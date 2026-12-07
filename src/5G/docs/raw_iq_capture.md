@@ -77,4 +77,4 @@ Ctrl+C / SIGTERM 请求停止 RX，再排空已入队的数据并关闭文件。
 python3 -m unittest discover -s ui/tests -p test_iq_capture.py -v
 ```
 
-这些测试不代表真实 USB/射频/磁盘吞吐验收。下一步在目标 Linux/B210 上先采一份 3 秒记录，检查完整性和实际参数，再将整个实验目录提供给离线分析；需要保留 IQ 本体，不要只复制 `.meta.txt` 或日志。现有 `replay_toa_iq` 主要检查同步/PBCH，尚未完整加载这些场景提示并输出修正后的 TOA；不能直接把其默认参数下的结果当作本模式的完整验收。
+离线回放请保留 `capture.c16`、`capture.meta.txt` 和 `blocks.csv`。回放会读取 SSB 场景提示，校验采样连续性，并尝试从同步解到 SIB1。命令和日志字段见 [原始 IQ 离线回放到 SIB1](README.md#原始-iq-离线回放到-sib1)。真实 USB、射频与磁盘吞吐，以及实采 SIB1 和校准后的 TOA 仍需实机验收。

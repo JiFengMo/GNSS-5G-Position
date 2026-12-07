@@ -168,6 +168,8 @@ int nr_type0_pdcch_build_dci10_si_softbits(const nr_cell_ctx_t *cell,
 int nr_sib1_pdsch_grant_from_dci(const nr_cell_ctx_t *cell,
                                  const nr_pdcch_dci10_si_obs_t *dci,
                                  nr_sib1_pdsch_grant_t *grant);
+int nr_sib1_decode_pdsch(const nr_cell_ctx_t *cell, const nr_iq_block_t *blk,
+                        const nr_sib1_pdsch_grant_t *grant, nr_sib1_tb_t *tb);
 
 /* anchor_write */
 int nr_anchor_write_burst(openair0_device_t *dev,

@@ -1,4 +1,4 @@
-#include "nr_pos_api.h"
+#include "nr_dl_phy_internal.h"
 
 #include <math.h>
 #include <string.h>
@@ -6,34 +6,10 @@
 
 static void nr_pdcch_gen_prbs(uint32_t c_init, uint8_t *c, uint32_t len)
 {
-  enum { NC = 1600 };
-  const uint32_t need = NC + len + 31U;
-  uint8_t *x1 = (uint8_t *)calloc(need, sizeof(*x1));
-  uint8_t *x2 = (uint8_t *)calloc(need, sizeof(*x2));
-
-  if (!x1 || !x2) {
-    free(x1);
-    free(x2);
-    if (c) {
-      memset(c, 0, sizeof(*c) * (size_t)len);
-    }
-    return;
-  }
-
-  x1[0] = 1U;
-  for (uint32_t i = 0U; i < 31U; i++) {
-    x2[i] = (uint8_t)((c_init >> i) & 1U);
-  }
-  for (uint32_t n = 0U; n < (NC + len); n++) {
-    x1[n + 31U] = (uint8_t)((x1[n + 3U] + x1[n]) & 1U);
-    x2[n + 31U] = (uint8_t)((x2[n + 3U] + x2[n + 2U] + x2[n + 1U] + x2[n]) & 1U);
-  }
+  nr_dl_gold_t gold = nr_dl_gold_init(c_init);
   for (uint32_t n = 0U; n < len; n++) {
-    c[n] = (uint8_t)((x1[n + NC] + x2[n + NC]) & 1U);
+    c[n] = nr_dl_gold_next(&gold);
   }
-
-  free(x1);
-  free(x2);
 }
 
 static uint32_t nr_pdcch_dmrs_cinit(uint16_t nid, uint32_t slot, uint32_t symbol)
@@ -376,11 +352,17 @@ static uint32_t nr_dci_payload_read(uint64_t payload, uint16_t *pos, uint8_t nbi
   return (uint32_t)((payload >> *pos) & mask);
 }
 
-static void nr_dci10_si_parse_fields(nr_pdcch_dci10_si_obs_t *dci)
+typedef enum { dci_si, dci_ra, dci_tc } nr_dci10_kind_t;
+
+static void nr_dci10_parse_fields(nr_pdcch_dci10_si_obs_t *dci, nr_dci10_kind_t kind)
 {
   uint16_t pos = dci ? dci->dci_payload_bits : 0U;
 
   if (!dci || dci->dci_payload_bits == 0U) {
+    return;
+  }
+  if (kind == dci_tc && nr_dci_payload_read(dci->payload, &pos, 1U) != 1U) {
+    dci->crc_ok = 0U; /* A TC-RNTI DCI 0_0 can have the same CRC and payload length. */
     return;
   }
 
@@ -392,11 +374,18 @@ static void nr_dci10_si_parse_fields(nr_pdcch_dci10_si_obs_t *dci)
       (uint8_t)nr_dci_payload_read(dci->payload, &pos, 1U);
   dci->mcs =
       (uint8_t)nr_dci_payload_read(dci->payload, &pos, 5U);
-  dci->redundancy_version =
-      (uint8_t)nr_dci_payload_read(dci->payload, &pos, 2U);
-  dci->system_info_indicator =
-      (uint8_t)nr_dci_payload_read(dci->payload, &pos, 1U);
-  if (pos > 0U) {
+  if (kind == dci_ra) {
+    dci->tb_scaling = (uint8_t)nr_dci_payload_read(dci->payload, &pos, 2U);
+  } else {
+    if (kind == dci_tc) {
+      (void)nr_dci_payload_read(dci->payload, &pos, 1U); /* NDI. */
+    }
+    dci->redundancy_version = (uint8_t)nr_dci_payload_read(dci->payload, &pos, 2U);
+    if (kind == dci_si) {
+      dci->system_info_indicator = (uint8_t)nr_dci_payload_read(dci->payload, &pos, 1U);
+    }
+  }
+  if (kind != dci_tc && pos > 0U) {
     dci->reserved_bits = (uint16_t)(dci->payload & ((1ULL << pos) - 1ULL));
   }
 }
@@ -696,9 +685,8 @@ uint16_t nr_type0_dci10_si_payload_bits(const nr_sib1_rx_plan_t *plan,
   return (uint16_t)(28U + f_bits);
 }
 
-int nr_type0_pdcch_build_dci10_si_softbits(const nr_cell_ctx_t *cell,
-                                           const nr_pdcch_candidate_obs_t *cand,
-                                           nr_pdcch_dci10_si_obs_t *dci)
+static int nr_pdcch_build_dci10(const nr_cell_ctx_t *cell, const nr_pdcch_candidate_obs_t *cand,
+                               uint16_t rnti, nr_dci10_kind_t kind, nr_pdcch_dci10_si_obs_t *dci)
 {
   nr_sib1_rx_plan_t local_plan;
   const nr_sib1_rx_plan_t *plan = cell ? &cell->sib1_rx : NULL;
@@ -739,9 +727,9 @@ int nr_type0_pdcch_build_dci10_si_softbits(const nr_cell_ctx_t *cell,
     return -1;
   }
 
-  nr_pdcch_gen_prbs((((uint32_t)plan->si_rnti << 16U) + plan->dmrs_scrambling_id) % (1U << 31U),
-                    scrambling,
-                    encoded_bits);
+  /* TS 38.211 7.3.2.3: SI and RA common search spaces use
+   * n_RNTI=0 and n_ID=PCI for modulation scrambling. */
+  nr_pdcch_gen_prbs(cell->pci, scrambling, encoded_bits);
 
   for (uint16_t re = 0U; re < cand->num_data_re; re++) {
     float llr_i = cand->eq_re[re].r;
@@ -783,8 +771,8 @@ int nr_type0_pdcch_build_dci10_si_softbits(const nr_cell_ctx_t *cell,
   dci->candidate_index = cand->candidate_index;
   dci->aggregation_level = cand->aggregation_level;
   dci->first_cce = cand->first_cce;
-  dci->rnti = plan->si_rnti;
-  dci->scrambling_id = plan->dmrs_scrambling_id;
+  dci->rnti = rnti;
+  dci->scrambling_id = cell->pci;
   dci->encoded_bits = encoded_bits;
   dci->dci_payload_bits = payload_bits;
   dci->freq_assignment_bits = freq_bits;
@@ -803,9 +791,28 @@ int nr_type0_pdcch_build_dci10_si_softbits(const nr_cell_ctx_t *cell,
     dci->crc_ok = (uint8_t)(decode_rc == 0);
     dci->crc_xor = crc_xor;
     dci->payload = decoded_payload;
-    nr_dci10_si_parse_fields(dci);
+    nr_dci10_parse_fields(dci, kind);
   }
   return 0;
+}
+
+int nr_type0_pdcch_build_dci10_si_softbits(const nr_cell_ctx_t *cell,
+                                           const nr_pdcch_candidate_obs_t *cand,
+                                           nr_pdcch_dci10_si_obs_t *dci)
+{
+  return nr_pdcch_build_dci10(cell, cand, 0xffffU, dci_si, dci);
+}
+
+int nr_pdcch_decode_rar_dci(const nr_cell_ctx_t *cell, const nr_pdcch_candidate_obs_t *candidate,
+                           uint16_t rnti, nr_pdcch_dci10_si_obs_t *dci)
+{
+  return nr_pdcch_build_dci10(cell, candidate, rnti, dci_ra, dci);
+}
+
+int nr_pdcch_decode_tc_dci(const nr_cell_ctx_t *cell, const nr_pdcch_candidate_obs_t *candidate,
+                          uint16_t rnti, nr_pdcch_dci10_si_obs_t *dci)
+{
+  return nr_pdcch_build_dci10(cell, candidate, rnti, dci_tc, dci);
 }
 
 int nr_type0_pdcch_extract_candidate(const nr_cell_ctx_t *cell,
@@ -821,10 +828,6 @@ int nr_type0_pdcch_extract_candidate(const nr_cell_ctx_t *cell,
   const nr_coreset0_grid_t *use_grid = grid;
   const nr_coreset0_dmrs_obs_t *use_dmrs = dmrs;
   const nr_sib1_rx_plan_t *plan = cell ? &cell->sib1_rx : NULL;
-  double data_pow_sum = 0.0;
-  double eq_pow_sum = 0.0;
-  uint16_t num_regs = 0U;
-  uint16_t out_re = 0U;
 
   if (!cand) {
     return -1;
@@ -858,6 +861,26 @@ int nr_type0_pdcch_extract_candidate(const nr_cell_ctx_t *cell,
     use_dmrs = &local_dmrs;
   }
 
+  return nr_pdcch_extract_css_candidate(plan, use_grid, use_dmrs, candidate_index, cand);
+}
+
+int nr_pdcch_extract_css_candidate(const nr_sib1_rx_plan_t *plan,
+                                  const nr_coreset0_grid_t *use_grid,
+                                  const nr_coreset0_dmrs_obs_t *use_dmrs,
+                                  uint8_t candidate_index, nr_pdcch_candidate_obs_t *cand)
+{
+  if (!cand) {
+    return -1;
+  }
+  memset(cand, 0, sizeof(*cand));
+  if (!plan || !plan->valid || !use_grid || !use_grid->valid ||
+      !use_dmrs || !use_dmrs->valid || candidate_index >= plan->candidate_count) {
+    return -1;
+  }
+  double data_pow_sum = 0.0;
+  double eq_pow_sum = 0.0;
+  uint16_t num_regs = 0U;
+  uint16_t out_re = 0U;
   cand->candidate_index = candidate_index;
   cand->aggregation_level = plan->candidates[candidate_index].aggregation_level;
   cand->first_cce = plan->candidates[candidate_index].first_cce;

@@ -13,6 +13,7 @@ set(BDS5G_MAIN_CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/config/config.f" CACHE FILEPA
 if(BDS5G_BUILD_TESTS)
   enable_testing()
 endif()
+find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
 if(BDS5G_BUILD_5G)
   add_subdirectory(src/5G)
 endif()
@@ -22,7 +23,6 @@ endif()
 if(BDS5G_BUILD_GNSS)
   add_subdirectory(src/GNSS)
 endif()
-find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_custom_target(nr-monitor-ui
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/ui/server.py" --config "${BDS5G_MAIN_CONFIG}"

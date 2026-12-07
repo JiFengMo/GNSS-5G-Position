@@ -1,4 +1,5 @@
 #include "nr_pos_api.h"
+#include "nr_pbch_profile.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -184,32 +185,33 @@ static void nr_pbch_parse_mib_bits(const uint8_t *payload_plain, nr_sync_state_t
   }
 
   memset(&mib, 0, sizeof(mib));
+  /* TS 38.331 6.2.1/6.2.2: BCCH-BCH choice bit, then six SFN bits, then MIB config. */
   mib.valid = 1U;
-  mib.subcarrier_spacing_common = payload_plain[6] & 1U;
+  mib.subcarrier_spacing_common = payload_plain[7] & 1U;
   mib.half_frame_bit = payload_plain[28] & 1U;
   mib.ssb_subcarrier_offset_msb = payload_plain[29] & 1U;
   mib.ssb_subcarrier_offset =
-      (uint8_t)(((payload_plain[7] & 1U) << 3U) |
-                ((payload_plain[8] & 1U) << 2U) |
-                ((payload_plain[9] & 1U) << 1U) |
-                (payload_plain[10] & 1U));
+      (uint8_t)(((payload_plain[8] & 1U) << 3U) |
+                ((payload_plain[9] & 1U) << 2U) |
+                ((payload_plain[10] & 1U) << 1U) |
+                (payload_plain[11] & 1U));
   mib.ssb_subcarrier_offset_full =
       (uint8_t)((mib.ssb_subcarrier_offset & 0x0FU) |
                 ((mib.ssb_subcarrier_offset_msb & 0x1U) << 4U));
-  mib.dmrs_typeA_position = payload_plain[11] & 1U;
+  mib.dmrs_typeA_position = payload_plain[12] & 1U;
   mib.control_resource_set_zero =
-      (uint8_t)(((payload_plain[12] & 1U) << 3U) |
-                ((payload_plain[13] & 1U) << 2U) |
-                ((payload_plain[14] & 1U) << 1U) |
-                (payload_plain[15] & 1U));
+      (uint8_t)(((payload_plain[13] & 1U) << 3U) |
+                ((payload_plain[14] & 1U) << 2U) |
+                ((payload_plain[15] & 1U) << 1U) |
+                (payload_plain[16] & 1U));
   mib.search_space_zero =
-      (uint8_t)(((payload_plain[16] & 1U) << 3U) |
-                ((payload_plain[17] & 1U) << 2U) |
-                ((payload_plain[18] & 1U) << 1U) |
-                (payload_plain[19] & 1U));
-  mib.cell_barred = payload_plain[20] & 1U;
-  mib.intra_freq_reselection = payload_plain[21] & 1U;
-  mib.spare = payload_plain[22] & 1U;
+      (uint8_t)(((payload_plain[17] & 1U) << 3U) |
+                ((payload_plain[18] & 1U) << 2U) |
+                ((payload_plain[19] & 1U) << 1U) |
+                (payload_plain[20] & 1U));
+  mib.cell_barred = payload_plain[21] & 1U;
+  mib.intra_freq_reselection = payload_plain[22] & 1U;
+  mib.spare = payload_plain[23] & 1U;
   sync->mib = mib;
 }
 
@@ -777,9 +779,13 @@ typedef struct {
   double metric;
   uint8_t parent;
   uint8_t bit;
-  uint8_t crc_state;
-  uint8_t crc_checksum[NR_PBCH_CRC];
 } nr_pbch_oai_candidate_t;
+
+typedef struct {
+  double metric;
+  double llr[NR_PBCH_POLAR_LEVELS][NR_PBCH_N];
+  uint8_t bit[NR_PBCH_POLAR_LEVELS][NR_PBCH_N];
+} nr_pbch_scl_path_t;
 
 static int nr_pbch_oai_candidate_cmp(const void *a, const void *b)
 {
@@ -791,7 +797,10 @@ static int nr_pbch_oai_candidate_cmp(const void *a, const void *b)
   if (ca->metric > cb->metric) {
     return 1;
   }
-  return (int)ca->parent - (int)cb->parent;
+  if (ca->parent != cb->parent) {
+    return (int)ca->parent - (int)cb->parent;
+  }
+  return (int)ca->bit - (int)cb->bit;
 }
 
 static double nr_pbch_softplus(double x)
@@ -815,112 +824,67 @@ static double nr_pbch_oai_compute_llr(double a, double b)
 }
 
 static void nr_pbch_oai_update_bit(uint8_t list_size,
-                                   uint16_t row,
-                                   uint16_t col,
-                                   uint8_t bit[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS],
-                                   uint8_t bit_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS])
+                                  uint16_t row,
+                                  uint16_t col,
+                                  nr_pbch_scl_path_t *paths,
+                                  uint8_t bit_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS])
 {
   const uint32_t offset = NR_PBCH_N / (1U << (NR_PBCH_POLAR_LEVELS - col));
+  const uint16_t child_col = (uint16_t)(col - 1U);
 
-  for (uint32_t p = 0U; p < list_size; p++) {
-    if ((row % (2U * offset)) >= offset) {
-      if (!bit_updated[row][col - 1U]) {
-        nr_pbch_oai_update_bit(list_size, row, (uint16_t)(col - 1U), bit, bit_updated);
-      }
-      bit[row][col][p] = bit[row][col - 1U][p];
-    } else {
-      if (!bit_updated[row][col - 1U]) {
-        nr_pbch_oai_update_bit(list_size, row, (uint16_t)(col - 1U), bit, bit_updated);
-      }
-      if (!bit_updated[row + offset][col - 1U]) {
-        nr_pbch_oai_update_bit(list_size, (uint16_t)(row + offset), (uint16_t)(col - 1U),
-                               bit, bit_updated);
-      }
-      bit[row][col][p] =
-          (uint8_t)((bit[row][col - 1U][p] + bit[row + offset][col - 1U][p]) & 1U);
+  if (!bit_updated[row][child_col]) {
+    nr_pbch_oai_update_bit(list_size, row, child_col, paths, bit_updated);
+  }
+  if ((row % (2U * offset)) >= offset) {
+    for (uint32_t p = 0U; p < list_size; p++) {
+      paths[p].bit[col][row] = paths[p].bit[child_col][row];
+    }
+  } else {
+    const uint16_t right = (uint16_t)(row + offset);
+    if (!bit_updated[right][child_col]) {
+      nr_pbch_oai_update_bit(list_size, right, child_col, paths, bit_updated);
+    }
+    for (uint32_t p = 0U; p < list_size; p++) {
+      paths[p].bit[col][row] = paths[p].bit[child_col][row] ^ paths[p].bit[child_col][right];
     }
   }
-
   bit_updated[row][col] = 1U;
 }
 
 static void nr_pbch_oai_update_llr(uint8_t list_size,
-                                   uint16_t row,
-                                   uint16_t col,
-                                   double llr[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS],
-                                   uint8_t llr_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS],
-                                   uint8_t bit[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS],
-                                   uint8_t bit_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS])
+                                  uint16_t row,
+                                  uint16_t col,
+                                  nr_pbch_scl_path_t *paths,
+                                  uint8_t llr_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS],
+                                  uint8_t bit_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS])
 {
   const uint32_t offset = NR_PBCH_N / (1U << (NR_PBCH_POLAR_LEVELS - col - 1U));
+  const uint16_t parent_col = (uint16_t)(col + 1U);
+  const int right_branch = (row % (2U * offset)) >= offset;
+  const uint16_t left = right_branch ? (uint16_t)(row - offset) : row;
+  const uint16_t right = (uint16_t)(left + offset);
 
-  for (uint32_t p = 0U; p < list_size; p++) {
-    if ((row % (2U * offset)) >= offset) {
-      if (!bit_updated[row - offset][col]) {
-        nr_pbch_oai_update_bit(list_size, (uint16_t)(row - offset), col, bit, bit_updated);
-      }
-      if (!llr_updated[row - offset][col + 1U]) {
-        nr_pbch_oai_update_llr(list_size, (uint16_t)(row - offset), (uint16_t)(col + 1U),
-                               llr, llr_updated, bit, bit_updated);
-      }
-      if (!llr_updated[row][col + 1U]) {
-        nr_pbch_oai_update_llr(list_size, row, (uint16_t)(col + 1U),
-                               llr, llr_updated, bit, bit_updated);
-      }
-      llr[row][col][p] =
-          (((bit[row - offset][col][p] != 0U) ? -1.0 : 1.0) * llr[row - offset][col + 1U][p]) +
-          llr[row][col + 1U][p];
-    } else {
-      if (!llr_updated[row][col + 1U]) {
-        nr_pbch_oai_update_llr(list_size, row, (uint16_t)(col + 1U),
-                               llr, llr_updated, bit, bit_updated);
-      }
-      if (!llr_updated[row + offset][col + 1U]) {
-        nr_pbch_oai_update_llr(list_size, (uint16_t)(row + offset), (uint16_t)(col + 1U),
-                               llr, llr_updated, bit, bit_updated);
-      }
-      llr[row][col][p] =
-          nr_pbch_oai_compute_llr(llr[row][col + 1U][p], llr[row + offset][col + 1U][p]);
+  if (right_branch && !bit_updated[left][col]) {
+    nr_pbch_oai_update_bit(list_size, left, col, paths, bit_updated);
+  }
+  if (!llr_updated[left][parent_col]) {
+    nr_pbch_oai_update_llr(list_size, left, parent_col, paths, llr_updated, bit_updated);
+  }
+  if (!llr_updated[right][parent_col]) {
+    nr_pbch_oai_update_llr(list_size, right, parent_col, paths, llr_updated, bit_updated);
+  }
+  if (right_branch) {
+    for (uint32_t p = 0U; p < list_size; p++) {
+      const double sign = paths[p].bit[col][left] ? -1.0 : 1.0;
+      paths[p].llr[col][row] = sign * paths[p].llr[parent_col][left] + paths[p].llr[parent_col][right];
+    }
+  } else {
+    for (uint32_t p = 0U; p < list_size; p++) {
+      paths[p].llr[col][row] = nr_pbch_oai_compute_llr(paths[p].llr[parent_col][left],
+                                                      paths[p].llr[parent_col][right]);
     }
   }
-
   llr_updated[row][col] = 1U;
-}
-
-static void nr_pbch_oai_update_path_metric(double *path_metric,
-                                           uint8_t list_size,
-                                           uint8_t bit_value,
-                                           uint16_t row,
-                                           double llr[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS])
-{
-  const double sign = bit_value ? 1.0 : -1.0;
-  for (uint32_t p = 0U; p < list_size; p++) {
-    path_metric[p] += nr_pbch_softplus(sign * llr[row][0][p]);
-  }
-}
-
-static void nr_pbch_oai_copy_path_double(double dst[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS],
-                                         uint8_t dst_path,
-                                         double src[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS],
-                                         uint8_t src_path)
-{
-  for (uint32_t n = 0U; n < NR_PBCH_N; n++) {
-    for (uint32_t c = 0U; c < NR_PBCH_POLAR_LEVELS; c++) {
-      dst[n][c][dst_path] = src[n][c][src_path];
-    }
-  }
-}
-
-static void nr_pbch_oai_copy_path_u8(uint8_t dst[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS],
-                                     uint8_t dst_path,
-                                     uint8_t src[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS],
-                                     uint8_t src_path)
-{
-  for (uint32_t n = 0U; n < NR_PBCH_N; n++) {
-    for (uint32_t c = 0U; c < NR_PBCH_POLAR_LEVELS; c++) {
-      dst[n][c][dst_path] = src[n][c][src_path];
-    }
-  }
 }
 
 static int nr_pbch_oai_ca_scl_decode(const float *llr_sub,
@@ -930,143 +894,71 @@ static int nr_pbch_oai_ca_scl_decode(const float *llr_sub,
                                      uint8_t *payload_plain,
                                      uint16_t pci)
 {
-  double llr[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS];
-  double old_llr[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS];
-  uint8_t bit[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS];
-  uint8_t old_bit[NR_PBCH_N][NR_PBCH_POLAR_LEVELS][NR_PBCH_MAX_PATHS];
-  uint8_t bit_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS];
-  uint8_t llr_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS];
-  uint8_t crc_checksum[NR_PBCH_CRC][NR_PBCH_SCL_LIST];
-  uint8_t old_crc_checksum[NR_PBCH_CRC][NR_PBCH_SCL_LIST];
-  uint8_t crc_state[NR_PBCH_SCL_LIST];
-  uint8_t old_crc_state[NR_PBCH_SCL_LIST];
-  uint8_t info_pattern[NR_PBCH_N];
-  uint8_t uhat[NR_PBCH_N];
+  nr_pbch_scl_path_t path_buffers[2][NR_PBCH_SCL_LIST];
+  nr_pbch_scl_path_t *paths = path_buffers[0];
+  nr_pbch_scl_path_t *next = path_buffers[1];
+  uint8_t bit_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS] = {{0}};
+  uint8_t llr_updated[NR_PBCH_N][NR_PBCH_POLAR_LEVELS] = {{0}};
   nr_pbch_oai_candidate_t cand[NR_PBCH_MAX_PATHS];
-  double path_metric[NR_PBCH_SCL_LIST];
-  double old_path_metric[NR_PBCH_SCL_LIST];
-  uint32_t non_frozen_bit = 0U;
   uint8_t current_list_size = 1U;
 
-  if (!llr_sub || !frozen || !info_pos || !payload_crc || !payload_plain) {
-    return -1;
-  }
-
-  memset(llr, 0, sizeof(llr));
-  memset(old_llr, 0, sizeof(old_llr));
-  memset(bit, 0, sizeof(bit));
-  memset(old_bit, 0, sizeof(old_bit));
-  memset(bit_updated, 0, sizeof(bit_updated));
-  memset(llr_updated, 0, sizeof(llr_updated));
-  memset(crc_checksum, 0, sizeof(crc_checksum));
-  memset(old_crc_checksum, 0, sizeof(old_crc_checksum));
-  memset(path_metric, 0, sizeof(path_metric));
-  memset(old_path_metric, 0, sizeof(old_path_metric));
-  memset(info_pattern, 0, sizeof(info_pattern));
-  memset(uhat, 0, sizeof(uhat));
-
+  memset(&paths[0], 0, sizeof(paths[0]));
   for (uint32_t n = 0U; n < NR_PBCH_N; n++) {
-    llr[n][NR_PBCH_POLAR_LEVELS - 1U][0] = (double)llr_sub[n];
+    paths[0].llr[NR_PBCH_POLAR_LEVELS - 1U][n] = (double)llr_sub[n];
     llr_updated[n][NR_PBCH_POLAR_LEVELS - 1U] = 1U;
-    info_pattern[n] = frozen[n] ? 0U : 1U;
-    bit_updated[n][0] = (uint8_t)(frozen[n] ? 1U : 0U);
-  }
-  for (uint32_t p = 0U; p < NR_PBCH_SCL_LIST; p++) {
-    crc_state[p] = 1U;
+    bit_updated[n][0] = frozen[n] != 0U;
   }
 
   for (uint32_t current_bit = 0U; current_bit < NR_PBCH_N; current_bit++) {
     nr_pbch_oai_update_llr(current_list_size, (uint16_t)current_bit, 0U,
-                           llr, llr_updated, bit, bit_updated);
+                           paths, llr_updated, bit_updated);
 
-    if (!info_pattern[current_bit]) {
-      nr_pbch_oai_update_path_metric(path_metric, current_list_size, 0U,
-                                     (uint16_t)current_bit, llr);
+    if (frozen[current_bit]) {
+      for (uint32_t p = 0U; p < current_list_size; p++) {
+        paths[p].metric += nr_pbch_softplus(-paths[p].llr[0][current_bit]);
+      }
       continue;
     }
 
-    {
-      uint32_t cand_count = 0U;
-
-      for (uint32_t p = 0U; p < current_list_size; p++) {
-        nr_pbch_oai_copy_path_double(old_llr, (uint8_t)p, llr, (uint8_t)p);
-        nr_pbch_oai_copy_path_u8(old_bit, (uint8_t)p, bit, (uint8_t)p);
-        old_path_metric[p] = path_metric[p];
-        old_crc_state[p] = crc_state[p];
-      }
-      memcpy(old_crc_checksum, crc_checksum, sizeof(old_crc_checksum));
-
-      for (uint32_t p = 0U; p < current_list_size; p++) {
-        cand[cand_count].metric =
-            old_path_metric[p] + nr_pbch_softplus(-old_llr[current_bit][0][p]);
-        cand[cand_count].parent = (uint8_t)p;
-        cand[cand_count].bit = 0U;
-        cand[cand_count].crc_state = old_crc_state[p];
-        for (uint32_t j = 0U; j < NR_PBCH_CRC; j++) {
-          cand[cand_count].crc_checksum[j] = old_crc_checksum[j][p];
-        }
-        cand_count++;
-
-        cand[cand_count].metric =
-            old_path_metric[p] + nr_pbch_softplus(old_llr[current_bit][0][p]);
-        cand[cand_count].parent = (uint8_t)p;
-        cand[cand_count].bit = 1U;
-        cand[cand_count].crc_state = old_crc_state[p];
-        for (uint32_t j = 0U; j < NR_PBCH_CRC; j++) {
-          cand[cand_count].crc_checksum[j] = old_crc_checksum[j][p];
-        }
-        cand_count++;
-      }
-
-      qsort(cand, cand_count, sizeof(cand[0]), nr_pbch_oai_candidate_cmp);
-      current_list_size = (uint8_t)((cand_count < NR_PBCH_SCL_LIST) ? cand_count : NR_PBCH_SCL_LIST);
-
-      for (uint32_t p = 0U; p < current_list_size; p++) {
-        const uint8_t parent = cand[p].parent;
-        nr_pbch_oai_copy_path_double(llr, (uint8_t)p, old_llr, parent);
-        nr_pbch_oai_copy_path_u8(bit, (uint8_t)p, old_bit, parent);
-        bit[current_bit][0][p] = cand[p].bit;
-        path_metric[p] = cand[p].metric;
-        crc_state[p] = cand[p].crc_state;
-        for (uint32_t j = 0U; j < NR_PBCH_CRC; j++) {
-          crc_checksum[j][p] = cand[p].crc_checksum[j];
-        }
-      }
-      bit_updated[current_bit][0] = 1U;
-      non_frozen_bit++;
-    }
-  }
-
-  {
-    uint8_t order[NR_PBCH_SCL_LIST];
-
+    const uint32_t cand_count = 2U * current_list_size;
     for (uint32_t p = 0U; p < current_list_size; p++) {
-      order[p] = (uint8_t)p;
+      const double llr = paths[p].llr[0][current_bit];
+      cand[2U * p] = (nr_pbch_oai_candidate_t){paths[p].metric + nr_pbch_softplus(-llr), (uint8_t)p, 0U};
+      cand[2U * p + 1U] = (nr_pbch_oai_candidate_t){paths[p].metric + nr_pbch_softplus(llr), (uint8_t)p, 1U};
     }
-    for (uint32_t i = 0U; i < current_list_size; i++) {
-      for (uint32_t j = i + 1U; j < current_list_size; j++) {
-        if (path_metric[order[j]] < path_metric[order[i]]) {
-          const uint8_t tmp = order[i];
-          order[i] = order[j];
-          order[j] = tmp;
-        }
-      }
-    }
+    qsort(cand, cand_count, sizeof(cand[0]), nr_pbch_oai_candidate_cmp);
+    current_list_size = (uint8_t)(cand_count < NR_PBCH_SCL_LIST ? cand_count : NR_PBCH_SCL_LIST);
 
-    for (uint32_t r = 0U; r < current_list_size; r++) {
-      const uint8_t path = order[r];
-      if (!crc_state[path]) {
-        continue;
-      }
-      for (uint32_t n = 0U; n < NR_PBCH_N; n++) {
-        uhat[n] = bit[n][0][path];
-      }
-      if (nr_pbch_extract_candidate(uhat, info_pos, payload_crc, payload_plain, pci) == 0) {
-        return 0;
+    /* Copy each surviving path once, with every parent still readable. */
+    for (uint32_t p = 0U; p < current_list_size; p++) {
+      next[p] = paths[cand[p].parent];
+      next[p].bit[0][current_bit] = cand[p].bit;
+      next[p].metric = cand[p].metric;
+    }
+    nr_pbch_scl_path_t *old = paths;
+    paths = next;
+    next = old;
+    bit_updated[current_bit][0] = 1U;
+  }
+
+  uint8_t order[NR_PBCH_SCL_LIST];
+  for (uint32_t p = 0U; p < current_list_size; p++) {
+    order[p] = (uint8_t)p;
+  }
+  for (uint32_t i = 0U; i < current_list_size; i++) {
+    for (uint32_t j = i + 1U; j < current_list_size; j++) {
+      if (paths[order[j]].metric < paths[order[i]].metric) {
+        const uint8_t tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
       }
     }
   }
-
+  for (uint32_t r = 0U; r < current_list_size; r++) {
+    if (nr_pbch_extract_candidate(paths[order[r]].bit[0], info_pos, payload_crc, payload_plain, pci) == 0) {
+      return 0;
+    }
+  }
   return -1;
 }
 
@@ -1261,12 +1153,22 @@ int nr_pbch_bch_decode(const float *llr, uint32_t llr_len, nr_sync_state_t *sync
   nr_pbch_subblock_deinterleave_llr(llr_rm, llr_sub);
 
   nr_pbch_build_info_set(info_pos, frozen);
-  if (nr_pbch_oai_generic_decoder_int16(llr_sub, frozen, info_pos,
-                                        payload_crc, payload_plain, sync->pci) != 0) {
-    if (nr_pbch_oai_ca_scl_decode(llr_sub, frozen, info_pos,
-                                  payload_crc, payload_plain, sync->pci) != 0) {
+  const int profile = nr_pbch_profile_enabled();
+  const clock_t int16_start = nr_pbch_profile_start(profile);
+  const int int16_rc = nr_pbch_oai_generic_decoder_int16(llr_sub, frozen, info_pos,
+                                                         payload_crc, payload_plain, sync->pci);
+  nr_pbch_profile_end("polar_int16", int16_start);
+  if (int16_rc != 0) {
+    const clock_t scl_start = nr_pbch_profile_start(profile);
+    const int scl_rc = nr_pbch_oai_ca_scl_decode(llr_sub, frozen, info_pos,
+                                                payload_crc, payload_plain, sync->pci);
+    nr_pbch_profile_end("polar_scl", scl_start);
+    if (scl_rc != 0) {
       return -1;
     }
+  }
+  if (payload_plain[0] != 0U) {
+    return -1; /* BCCH-BCH messageClassExtension. */
   }
 
   for (uint32_t i = 0; i < 24U; i++) {

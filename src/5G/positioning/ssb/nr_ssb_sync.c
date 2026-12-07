@@ -1,6 +1,7 @@
 #include "nr_pos_types.h"
 #include "nr_pos_api.h"
 #include "nr_monitor.h"
+#include "nr_pbch_profile.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -757,6 +758,7 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
           *sync = trial0;
           sync->pbch_ok = 1;
           sync->pbch_fail_stage = NR_PBCH_FAIL_NONE;
+          sync->pbch_metric = dmrs0;
           sync->pbch_llr_valid = 1U;
           sync->pbch_noise_var = noise0;
           sync->pbch_cpe_rad = cpe0;
@@ -789,6 +791,9 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
            sync->snr_db);
   }
 
+  const int profile = nr_pbch_profile_enabled();
+  clock_t grid_ticks = 0, dmrs_ticks = 0;
+  unsigned grid_calls = 0, dmrs_calls = 0;
   for (uint32_t p = 0U; p < pci_hyp_count; p++) {
     const uint16_t pci = (sync->pci_hyp_count > 0U) ? sync->pci_hyp[p] : sync->pci;
     const int16_t sss_delta_bias =
@@ -798,17 +803,21 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
         nr_ssb_window_t win;
         const int32_t total_delta = timing_deltas[g] + (int32_t)sss_delta_bias;
         const uint32_t grid_idx = g * (uint32_t)(sizeof(cfo_deltas_hz) / sizeof(cfo_deltas_hz[0])) + c;
-        if (nr_ssb_extract_window_shifted(blk, sync, total_delta, &win) != 0) {
-          continue;
-        }
-        if (nr_ssb_demod(blk, &win, sync->cfo_hz + cfo_deltas_hz[c], &grids[grid_idx]) != 0 ||
-            !grids[grid_idx].valid) {
+        const clock_t grid_start = nr_pbch_profile_start(profile);
+        const int grid_failed = nr_ssb_extract_window_shifted(blk, sync, total_delta, &win) != 0 ||
+            nr_ssb_demod(blk, &win, sync->cfo_hz + cfo_deltas_hz[c], &grids[grid_idx]) != 0 ||
+            !grids[grid_idx].valid;
+        nr_pbch_profile_accumulate(grid_start, &grid_ticks);
+        ++grid_calls;
+        if (grid_failed) {
           continue;
         }
         float best_ssb_metric_for_pci = -1.0f;
         uint8_t best_ssb_for_pci = 0;
         uint8_t best_n_hf_for_pci = 0;
         float second_ssb_metric_for_pci = -1.0f;
+        const clock_t dmrs_start = nr_pbch_profile_start(profile);
+        dmrs_calls += (unsigned)ssb_candidate_count * n_hf_count;
         for (uint8_t s = 0U; s < ssb_candidate_count; s++) {
           const uint8_t ssb_idx = (uint8_t)(ssb_candidate_start + s);
           for (uint8_t n_hf = 0U; n_hf < n_hf_count; n_hf++) {
@@ -864,10 +873,15 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
         if (second_ssb_metric_for_pci >= 0.0f && second_ssb_metric_for_pci > second_metric) {
           second_metric = second_ssb_metric_for_pci;
         }
+        nr_pbch_profile_accumulate(dmrs_start, &dmrs_ticks);
       }
     }
   }
 
+  if (profile) {
+    nr_pbch_profile_report("candidate_grid", grid_ticks, grid_calls);
+    nr_pbch_profile_report("dmrs_rank", dmrs_ticks, dmrs_calls);
+  }
   if (best_metric >= 0.0f) {
     nr_pbch_sync_apply_hyp(sync, &best_hyp, second_metric);
   } else {

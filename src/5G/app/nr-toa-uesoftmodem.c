@@ -368,6 +368,28 @@ static void nr_toa_log_cell_ctx(const nr_cell_ctx_t *cell,
                    (unsigned)live_grant.dmrs_typeA_position,
                    (unsigned)live_grant.mux_pattern,
                    (unsigned)live_grant.dlsch_scs_khz);
+
+            nr_sib1_tb_t tb;
+            const int rc = nr_sib1_decode_pdsch(cell, blk, &live_grant, &tb);
+            if (rc == NR_SIB1_TB_OK) {
+              char hex[2U * NR_SIB1_MAX_TB_BYTES + 1U];
+              static const char digits[] = "0123456789abcdef";
+              for (uint16_t i = 0; i < tb.num_bytes; ++i) {
+                hex[2U * i] = digits[tb.bytes[i] >> 4U];
+                hex[2U * i + 1U] = digits[tb.bytes[i] & 15U];
+              }
+              hex[2U * tb.num_bytes] = '\0';
+              printf("sib1_tb: crc=ok pci=%u frame=%u slot=%u iterations=%u bytes=%u hex=%s\n",
+                     (unsigned)cell->pci, (unsigned)live_grant.pdsch_frame,
+                     (unsigned)live_grant.pdsch_slot, (unsigned)tb.iterations,
+                     (unsigned)tb.num_bytes, hex);
+            } else {
+              printf("sib1_tb: status=%s pci=%u frame=%u slot=%u iterations=%u\n",
+                     rc == NR_SIB1_NEED_IQ ? "need_iq" : rc == NR_SIB1_UNSUPPORTED ? "unsupported" :
+                     rc == NR_SIB1_CRC_FAIL ? "crc_fail" : "rx_error",
+                     (unsigned)cell->pci, (unsigned)live_grant.pdsch_frame,
+                     (unsigned)live_grant.pdsch_slot, (unsigned)tb.iterations);
+            }
           }
         }
       }

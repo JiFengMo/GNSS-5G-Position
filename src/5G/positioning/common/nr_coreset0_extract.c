@@ -1,18 +1,47 @@
-#include "nr_pos_api.h"
+#include "nr_dl_phy_internal.h"
 
 #include <math.h>
 #include <string.h>
 
-int nr_type0_coreset0_extract_grid(const nr_cell_ctx_t *cell,
-                                   const nr_iq_block_t *blk,
-                                   nr_coreset0_grid_t *grid)
+int nr_dl_extract_symbol(const nr_iq_block_t *blk, uint32_t nfft,
+                         uint32_t fft_start, float cfo_hz,
+                         int32_t first_sc, uint32_t count, cf32_t *re)
 {
-  nr_coreset0_monitor_window_t win;
+  const double shifted_first_sc = first_sc + blk->ssb_freq_offset_hz * nfft / blk->fs_hz;
+  if (nfft == 0U || fft_start > blk->nsamps || nfft > blk->nsamps - fft_start ||
+      !isfinite(shifted_first_sc) || shifted_first_sc < -(double)nfft / 2.0 ||
+      shifted_first_sc + count - 1.0 >= (double)nfft / 2.0) {
+    return -1;
+  }
+  /* Keep the SSB center correction phase continuous across OFDM symbols. */
+  const double correction_step = -2.0 * M_PI * (cfo_hz + blk->ssb_freq_offset_hz) / blk->fs_hz;
+  const double phase_start = correction_step * fft_start;
+  const c16_t *iq = blk->rx[0] + fft_start;
+  for (uint32_t sc = 0; sc < count; ++sc) {
+    const double step = correction_step - 2.0 * M_PI * (first_sc + (int32_t)sc) / nfft;
+    const double rot_r = cos(step), rot_i = sin(step);
+    double c = cos(phase_start), s = sin(phase_start);
+    double sr = 0.0, si = 0.0;
+    for (uint32_t n = 0; n < nfft; ++n) {
+      sr += iq[n].r * c - iq[n].i * s;
+      si += iq[n].r * s + iq[n].i * c;
+      const double next = c * rot_r - s * rot_i;
+      s = s * rot_r + c * rot_i;
+      c = next;
+    }
+    re[sc] = (cf32_t){.r = (float)(sr / nfft), .i = (float)(si / nfft)};
+  }
+  return 0;
+}
+
+int nr_coreset0_extract_grid_window(const nr_cell_ctx_t *cell, const nr_iq_block_t *blk,
+                                    const nr_coreset0_monitor_window_t *window,
+                                    nr_coreset0_grid_t *grid)
+{
   const uint32_t scs_khz =
       (cell && cell->type0_css.valid && cell->type0_css.scs_pdcch_khz > 0U)
           ? cell->type0_css.scs_pdcch_khz
           : nr_scs_khz_from_mib(cell ? &cell->mib : NULL);
-  const uint32_t nfft = nr_v0_ssb_nfft(blk ? blk->fs_hz : 0.0);
   const int32_t num_subcarriers =
       cell && cell->type0_css.valid ? (cell->type0_css.num_rbs * 12) : 0;
 
@@ -21,19 +50,18 @@ int nr_type0_coreset0_extract_grid(const nr_cell_ctx_t *cell,
   }
   memset(grid, 0, sizeof(*grid));
 
-  if (!cell || !blk || !blk->rx[0] || !cell->valid || !cell->mib.valid || !cell->type0_css.valid) {
+  if (!window || !window->valid || !window->num_symbols || window->num_symbols > NR_CORESET0_MAX_SYMBOLS ||
+      !cell || !blk || !blk->rx[0] || !cell->valid || !cell->mib.valid || !cell->type0_css.valid ||
+      !isfinite(blk->fs_hz) || blk->fs_hz <= 0.0 || !isfinite(cell->cfo_hz)) {
     return -1;
   }
+  const uint32_t nfft = nr_v0_ssb_nfft(blk->fs_hz);
 
   if (num_subcarriers <= 0 || num_subcarriers > NR_CORESET0_MAX_SC) {
     return -1;
   }
 
-  if (nr_type0_coreset0_monitor_window(cell, blk, &win) != 0 || !win.valid) {
-    return -1;
-  }
-
-  memset(grid, 0, sizeof(*grid));
+  const nr_coreset0_monitor_window_t win = *window;
   grid->valid = 1U;
   grid->frame = win.frame;
   grid->slot = win.slot;
@@ -58,28 +86,11 @@ int nr_type0_coreset0_extract_grid(const nr_cell_ctx_t *cell,
       const uint32_t cp = nr_ofdm_symbol_cp_len_fs(blk->fs_hz, scs_khz, abs_sym);
       const uint64_t fft_start = sym_start + cp;
 
-      if (fft_start + nfft > blk->nsamps) {
+      if (fft_start > UINT32_MAX ||
+          nr_dl_extract_symbol(blk, nfft, (uint32_t)fft_start, cell->cfo_hz,
+                               win.start_sc_rel_dc, (uint32_t)num_subcarriers, grid->re[sym]) != 0) {
+        grid->valid = 0U;
         return -1;
-      }
-
-      for (int32_t sc = 0; sc < num_subcarriers; sc++) {
-        const int32_t k_rel = win.start_sc_rel_dc + sc;
-        double sr = 0.0;
-        double si = 0.0;
-        const c16_t *x = blk->rx[0];
-
-        for (uint32_t n = 0U; n < nfft; n++) {
-          const double xr = (double)x[fft_start + n].r;
-          const double xq = (double)x[fft_start + n].i;
-          const double ph = -2.0 * M_PI * (double)k_rel * (double)n / (double)nfft;
-          const double c = cos(ph);
-          const double s = sin(ph);
-          sr += xr * c - xq * s;
-          si += xr * s + xq * c;
-        }
-
-        grid->re[sym][sc].r = (float)(sr / (double)nfft);
-        grid->re[sym][sc].i = (float)(si / (double)nfft);
       }
     }
   }
@@ -109,4 +120,12 @@ int nr_type0_coreset0_extract_grid(const nr_cell_ctx_t *cell,
   }
 
   return 0;
+}
+
+int nr_type0_coreset0_extract_grid(const nr_cell_ctx_t *cell, const nr_iq_block_t *blk,
+                                   nr_coreset0_grid_t *grid)
+{
+  nr_coreset0_monitor_window_t win = {0};
+  (void)nr_type0_coreset0_monitor_window(cell, blk, &win);
+  return nr_coreset0_extract_grid_window(cell, blk, &win, grid);
 }

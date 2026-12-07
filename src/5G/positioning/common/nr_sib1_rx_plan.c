@@ -1,4 +1,4 @@
-#include "nr_pos_api.h"
+#include "nr_dl_phy_internal.h"
 
 #include <string.h>
 
@@ -63,42 +63,22 @@ static uint16_t nr_sl_to_bitmap(uint32_t first_symbol, uint32_t num_symbols)
   return bitmap;
 }
 
-static uint8_t nr_sib1_common_css_candidates(uint8_t aggregation_level)
-{
-  switch (aggregation_level) {
-    case 1U:
-    case 2U:
-      return 0U;
-    case 4U:
-      return 4U;
-    case 8U:
-      return 2U;
-    case 16U:
-      return 1U;
-    default:
-      return 0U;
-  }
-}
-
-static void nr_sib1_fill_candidates(nr_sib1_rx_plan_t *plan)
+int nr_pdcch_fill_css_candidates(nr_sib1_rx_plan_t *plan, const uint8_t counts[5])
 {
   uint8_t count = 0U;
   int n_cce_sym = 0;
   int n_cces = 0;
 
-  if (!plan) {
-    return;
-  }
-
+  plan->candidate_count = 0U;
   n_cce_sym = (plan->coreset_num_rbs > 0) ? (plan->coreset_num_rbs / 6) : 0;
   n_cces = n_cce_sym * plan->coreset_num_symbols;
   if (n_cces <= 0) {
-    return;
+    return -1;
   }
 
-  for (int maxL = 16; maxL > 0; maxL >>= 1) {
-    const uint8_t aggregation = (uint8_t)maxL;
-    const uint8_t max_candidates = nr_sib1_common_css_candidates(aggregation);
+  for (int level = 4; level >= 0; --level) {
+    const uint8_t aggregation = (uint8_t)(1U << level);
+    const uint8_t max_candidates = counts[level];
     if (max_candidates == 0U || n_cces < aggregation) {
       continue;
     }
@@ -118,7 +98,10 @@ static void nr_sib1_fill_candidates(nr_sib1_rx_plan_t *plan)
           break;
         }
       }
-      if (!duplicated && count < NR_MAX_PDCCH_CANDIDATES) {
+      if (!duplicated) {
+        if (count == NR_MAX_PDCCH_CANDIDATES) {
+          return -1;
+        }
         plan->candidates[count].aggregation_level = aggregation;
         plan->candidates[count].first_cce = first_cce;
         count++;
@@ -127,6 +110,7 @@ static void nr_sib1_fill_candidates(nr_sib1_rx_plan_t *plan)
   }
 
   plan->candidate_count = count;
+  return 0;
 }
 
 static int nr_sib1_rx_plan_build(const nr_cell_ctx_t *cell,
@@ -182,7 +166,8 @@ static int nr_sib1_rx_plan_build(const nr_cell_ctx_t *cell,
   plan->dmrs_scrambling_id = cell->pci;
   plan->monitoring_active_now =
       nr_type0_css_is_monitoring_occasion(&cell->type0_css, frame, slot) ? 1U : 0U;
-  nr_sib1_fill_candidates(plan);
+  static const uint8_t counts[] = {0U, 0U, 4U, 2U, 1U};
+  (void)nr_pdcch_fill_css_candidates(plan, counts);
   return 0;
 }
 
@@ -365,7 +350,7 @@ static int nr_sib1_riv_to_rb(uint16_t riv,
   const uint16_t tmp = n_rb ? (uint16_t)(riv / n_rb) : 0U;
   const uint16_t tmp2 = n_rb ? (uint16_t)(riv % n_rb) : 0U;
 
-  if (!n_rb || !rb_start || !rb_size) {
+  if (!n_rb || !rb_start || !rb_size || riv >= (uint32_t)n_rb * (n_rb + 1U) / 2U) {
     return -1;
   }
 
@@ -383,9 +368,10 @@ static int nr_sib1_riv_to_rb(uint16_t riv,
   return 0;
 }
 
-int nr_sib1_pdsch_grant_from_dci(const nr_cell_ctx_t *cell,
-                                 const nr_pdcch_dci10_si_obs_t *dci,
-                                 nr_sib1_pdsch_grant_t *grant)
+static int nr_pdsch_grant_from_dci(const nr_cell_ctx_t *cell,
+                                  const nr_pdcch_dci10_si_obs_t *dci,
+                                  const nr_dl_time_allocation_t *allocations,
+                                  uint8_t allocation_count, nr_sib1_pdsch_grant_t *grant)
 {
   const uint16_t n_rb = (uint16_t)((cell && cell->type0_css.num_rbs > 0)
                                       ? cell->type0_css.num_rbs
@@ -401,7 +387,7 @@ int nr_sib1_pdsch_grant_from_dci(const nr_cell_ctx_t *cell,
 
   if (!cell || !cell->valid || !cell->mib.valid || !cell->type0_css.valid ||
       !dci || !dci->valid || !dci->decoder_ready || !dci->crc_ok ||
-      dci->rnti != NR_SI_RNTI || slots_per_frame <= 0) {
+      slots_per_frame <= 0) {
     return -1;
   }
 
@@ -419,8 +405,23 @@ int nr_sib1_pdsch_grant_from_dci(const nr_cell_ctx_t *cell,
   grant->redundancy_version = dci->redundancy_version;
   grant->system_info_indicator = dci->system_info_indicator;
 
-  if (nr_sib1_default_tda(cell, dci->time_domain_assignment, grant) != 0 ||
-      nr_sib1_riv_to_rb(dci->frequency_domain_assignment, n_rb,
+  if (allocation_count) {
+    if (!allocations || dci->time_domain_assignment >= allocation_count) {
+      return -1;
+    }
+    const nr_dl_time_allocation_t *tda = &allocations[dci->time_domain_assignment];
+    grant->time_domain_assignment = dci->time_domain_assignment;
+    grant->mapping_type_a = tda->mapping_type_a;
+    grant->k0 = tda->k0;
+    grant->start_symbol = tda->start_symbol;
+    grant->num_symbols = tda->num_symbols;
+    grant->dmrs_typeA_position = cell->mib.dmrs_typeA_position;
+    grant->mux_pattern = cell->type0_css.mux_pattern;
+    grant->dlsch_scs_khz = (uint8_t)nr_scs_khz_from_mib(&cell->mib);
+  } else if (nr_sib1_default_tda(cell, dci->time_domain_assignment, grant) != 0) {
+    return -1;
+  }
+  if (nr_sib1_riv_to_rb(dci->frequency_domain_assignment, n_rb,
                         &grant->rb_start, &grant->rb_size) != 0) {
     memset(grant, 0, sizeof(*grant));
     return -1;
@@ -431,5 +432,36 @@ int nr_sib1_pdsch_grant_from_dci(const nr_cell_ctx_t *cell,
   grant->pdsch_frame = (pdsch_abs_slot / (uint32_t)slots_per_frame) % 1024U;
   grant->pdsch_slot = pdsch_abs_slot % (uint32_t)slots_per_frame;
   grant->valid = 1U;
+  return 0;
+}
+
+int nr_sib1_pdsch_grant_from_dci(const nr_cell_ctx_t *cell,
+                                 const nr_pdcch_dci10_si_obs_t *dci, nr_sib1_pdsch_grant_t *grant)
+{
+  if (!dci || dci->rnti != NR_SI_RNTI || dci->system_info_indicator) {
+    if (grant) {
+      memset(grant, 0, sizeof(*grant));
+    }
+    return -1;
+  }
+  return nr_pdsch_grant_from_dci(cell, dci, NULL, 0U, grant);
+}
+
+int nr_css_pdsch_grant_from_dci(const nr_cell_ctx_t *cell,
+                               const nr_pdcch_dci10_si_obs_t *dci, uint16_t coreset_start_crb,
+                               const nr_dl_time_allocation_t *allocations, uint8_t allocation_count,
+                               nr_sib1_pdsch_grant_t *grant)
+{
+  if (!dci || !dci->rnti || dci->rnti >= NR_SI_RNTI || dci->tb_scaling > 2U) {
+    if (grant) {
+      memset(grant, 0, sizeof(*grant));
+    }
+    return -1;
+  }
+  if (nr_pdsch_grant_from_dci(cell, dci, allocations, allocation_count, grant) != 0) {
+    return -1;
+  }
+  grant->tb_scaling = dci->tb_scaling;
+  grant->dmrs_rb_offset = coreset_start_crb;
   return 0;
 }

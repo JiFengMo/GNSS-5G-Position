@@ -39,12 +39,11 @@ uint32_t nr_ofdm_symbol_cp_len_fs(double fs_hz, uint32_t scs_khz, uint32_t abs_s
 {
   const uint32_t nfft = nr_v0_ssb_nfft(fs_hz);
   const int mu = nr_numerology_from_scs_khz(scs_khz);
-  const double short_cp = (144.0 * (double)nfft) / 2048.0;
-  const double long_cp = ((144.0 + 16.0 * (double)(1U << mu)) * (double)nfft) / 2048.0;
-
   if (mu < 0) {
     return 0U;
   }
+  const double short_cp = (144.0 * (double)nfft) / 2048.0;
+  const double long_cp = ((144.0 + 16.0 * (double)(1U << mu)) * (double)nfft) / 2048.0;
 
   return (abs_symbol_index % (uint32_t)(7U << mu)) == 0U
            ? (uint32_t)llround(long_cp)
@@ -121,38 +120,27 @@ int nr_cell_build_timing_ref(const nr_iq_block_t *blk,
           ? cell->type0_css.scs_pdcch_khz
           : nr_scs_khz_from_mib(cell ? &cell->mib : NULL);
   const int slots_per_frame = nr_slots_per_frame_from_scs_khz(scs_khz);
-  const uint32_t ssb_symbol_in_slot = cell ? (uint32_t)(cell->ssb_start_symbol_abs % 14U) : 0U;
-  uint64_t ssb_symbol_offset_in_slot = 0U;
-  uint64_t slot_start_abs_samp = 0U;
-  uint64_t slot_start_in_frame = 0U;
-  int64_t ssb_start_rel_samp = 0;
 
   if (!blk || !sync || !cell || !cell->valid || !cell->mib.valid || !cell->type0_css.valid) {
     return -1;
   }
 
-  if (slots_per_frame <= 0 || cell->ssb_start_slot >= (uint16_t)slots_per_frame) {
+  if (slots_per_frame <= 0 || cell->ssb_start_slot >= (uint16_t)(slots_per_frame / 2)) {
     return -1;
   }
 
-  for (uint32_t sym = 0U; sym < ssb_symbol_in_slot; sym++) {
-    ssb_symbol_offset_in_slot +=
-        nr_ofdm_symbol_len_fs(blk->fs_hz, scs_khz, (uint32_t)cell->ssb_start_slot * 14U + sym);
+  const uint32_t ssb_slot = cell->ssb_start_slot +
+      (cell->mib.half_frame_bit ? (uint32_t)slots_per_frame / 2U : 0U);
+  uint64_t ssb_in_frame = nr_slot_start_samp_in_frame_fs(blk->fs_hz, scs_khz, ssb_slot);
+  for (uint32_t sym = 0U; sym < cell->ssb_start_symbol_abs % 14U; sym++) {
+    ssb_in_frame += nr_ofdm_symbol_len_fs(blk->fs_hz, scs_khz, ssb_slot * 14U + sym);
   }
-
-  ssb_start_rel_samp = (int64_t)sync->coarse_offset_samp + sync->cum_tracking_shift_samp;
-  if (ssb_start_rel_samp < 0 || (uint64_t)ssb_start_rel_samp < ssb_symbol_offset_in_slot) {
+  const int64_t ssb_start_rel_samp = (int64_t)sync->coarse_offset_samp + sync->cum_tracking_shift_samp;
+  if (ssb_start_rel_samp < 0 || blk->abs_samp0 + (uint64_t)ssb_start_rel_samp < ssb_in_frame) {
     return -1;
   }
 
-  slot_start_abs_samp =
-      blk->abs_samp0 + (uint64_t)ssb_start_rel_samp - ssb_symbol_offset_in_slot;
-  slot_start_in_frame = nr_slot_start_samp_in_frame_fs(blk->fs_hz, scs_khz, cell->ssb_start_slot);
-  if (slot_start_abs_samp < slot_start_in_frame) {
-    return -1;
-  }
-
-  cell->frame_start_abs_samp = slot_start_abs_samp - slot_start_in_frame;
+  cell->frame_start_abs_samp = blk->abs_samp0 + (uint64_t)ssb_start_rel_samp - ssb_in_frame;
   cell->timing_ref_fs_hz = blk->fs_hz;
   cell->timing_ref_valid = 1U;
   return 0;

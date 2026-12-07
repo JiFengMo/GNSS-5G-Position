@@ -274,6 +274,7 @@ typedef struct {
   uint8_t mcs;
   uint8_t redundancy_version;
   uint8_t system_info_indicator;
+  uint8_t tb_scaling;
   uint16_t reserved_bits;
   float mean_abs_llr;
   float max_abs_llr;
@@ -307,7 +308,34 @@ typedef struct {
   uint8_t dmrs_typeA_position;
   uint8_t mux_pattern;
   uint8_t dlsch_scs_khz;
+  uint8_t tb_scaling;
+  uint16_t dmrs_rb_offset;
 } nr_sib1_pdsch_grant_t;
+
+typedef struct {
+  uint8_t k0;
+  uint8_t start_symbol;
+  uint8_t num_symbols;
+  uint8_t mapping_type_a;
+} nr_dl_time_allocation_t;
+
+#define NR_SIB1_MAX_TB_BYTES 478U
+
+typedef enum {
+  NR_SIB1_TB_OK = 0,
+  NR_SIB1_NEED_IQ = 1,
+  NR_SIB1_UNSUPPORTED = 2,
+  NR_SIB1_CRC_FAIL = 3,
+  NR_SIB1_RX_ERROR = -1
+} nr_sib1_rx_result_t;
+
+typedef struct {
+  uint16_t num_bytes;
+  uint8_t iterations;
+  uint8_t gf2_attempted;
+  uint8_t gf2_recovered;
+  uint8_t bytes[NR_SIB1_MAX_TB_BYTES]; /* Packed MSB first, CRC removed. */
+} nr_sib1_tb_t;
 
 typedef struct {
   double center_freq_hz;
