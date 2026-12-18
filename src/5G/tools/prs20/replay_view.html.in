@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>下行 PRS · 逐窗回放</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#122f3c;--green:#006d64;--line:#d5e1e2;--muted:#536c78;--amber:#ae501b}
+body{margin:0;background:#f1f5f5;color:var(--ink);font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1210px;margin:auto;padding:32px 28px}
+header,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:30px;letter-spacing:-.035em;margin:3px 0}h2{font-size:18px}
+small,.muted,footer{color:var(--muted);font-size:13px}strong{color:var(--green)}
+.tag{font-weight:700;font-size:13px;color:var(--green);letter-spacing:.07em}
+button,select{cursor:pointer;padding:7px 12px;background:white;border-radius:7px;border:1px solid #bdd0d2;color:var(--ink);font:inherit;font-weight:600}
+button:disabled{cursor:default;opacity:.45}
+button[aria-pressed=true]{color:white;background:var(--ink);border-color:var(--ink)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #3faba0;outline-offset:3px}
+section,aside{background:white;border:1px solid var(--line);border-radius:13px;padding:20px 22px;min-width:0}
+.methods,.layout{display:grid;gap:14px;margin-top:20px}
+.methods{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+.methods button{padding:14px 18px;text-align:left;border:1px solid var(--line);border-radius:12px;font-weight:500}
+.methods button[aria-pressed=true]{color:var(--green);background:#e3f4ef;border-color:var(--green);box-shadow:inset 0 0 0 1px}
+.methods b{font-size:16px}.methods span{display:block;font:600 24px/1.6 Consolas,monospace;letter-spacing:.01em}
+.layout{grid-template-columns:minmax(0,2.3fr) minmax(285px,1fr);margin-top:14px}
+canvas{display:block;width:100%;height:244px;cursor:crosshair;touch-action:pan-y}
+.legend{display:flex;gap:14px;flex-wrap:wrap;margin:12px 0 4px;font-size:13px}
+.legend span:before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;background:var(--color)}
+nav{border-top:1px solid var(--line);padding-top:12px}nav input{flex:1;min-width:65px;accent-color:var(--green)}
+nav button{padding:4px 12px}#index{font-family:Consolas,monospace}
+#state{border-radius:6px;padding:4px 8px;font-weight:700;font-size:13px;background:#eef3f3}
+#why{margin:14px 0 9px;color:#365360;min-height:48px;font-size:14px}
+dl{margin:0}dl div{display:flex;justify-content:space-between;border-top:1px solid #e7eeee;padding:7px 0;gap:8px}
+dt{color:var(--muted);font-size:14px}dd{margin:0;font-family:Consolas,monospace}
+#comparison{margin-top:14px;padding:15px 22px}#comparison p{margin-top:4px}
+footer{margin:16px 0;overflow-wrap:anywhere}
+@media(max-width:850px){.layout{grid-template-columns:1fr}main{padding:20px 14px}.methods{gap:8px}.methods button{padding:10px}}
+@media(max-width:680px){.methods{grid-template-columns:1fr}.methods button{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}.methods span{font-size:17px}.methods b{font-size:14px}.methods small{width:100%}section,aside{padding:14px}h1{font-size:25px}nav{gap:6px}nav button{padding:4px 7px}}
+</style>
+<main>
+  <header>
+    <div><div class="tag" id="source">5G 测时实验　 /　离线结果</div><h1>下行 PRS 逐窗回放</h1>
+      <p class="muted">20 MHz　·　48 RB　·　30.72 MS/s　·　20 ms / 窗</p></div>
+    <div><label for="run">录波　</label><select id="run"></select></div>
+  </header>
+  <div class="methods" id="methods" role="group" aria-label="切换检测方法"></div>
+  <div class="layout">
+    <section>
+      <div class="line"><h2>逐窗观测</h2>
+        <select id="metric" aria-label="纵轴">
+          <option value="quality">PRS 相干度</option>
+          <option value="raw_ns">PRS 时延偏离中位数 / ns</option>
+          <option value="delta_ns">同帧 PRS − SSB / ns</option>
+        </select>
+      </div>
+      <div class="legend"><span style="--color:#008176">检出</span><span style="--color:#4d59bd">回溯检出</span>
+        <span style="--color:#bd591c">拒绝</span><span style="--color:#9aaab2">无对应值</span></div>
+      <canvas id="chart" aria-label="点击选择窗口，或使用下方滑块"></canvas>
+      <nav aria-label="选择窗口"><button id="prev">上一窗</button><input id="slider" type="range" min="0" value="0" aria-label="计划窗序号">
+        <output id="index"></output><button id="next">下一窗</button></nav>
+    </section>
+    <aside aria-live="polite">
+      <div class="line"><h2 id="sfn"></h2><span id="state"></span></div>
+      <p id="why"></p><dl id="detail"></dl>
+    </aside>
+  </div>
+  <section id="comparison"><h2>同帧时延差</h2><p id="paired"></p>
+    <p class="muted">只对同帧实测的两种信号作差。原始时延含设备和时钟偏移，标准差描述本轮有效窗的波动，尚未标定绝对距离。</p>
+  </section>
+  <footer id="footer"></footer>
+</main>
+<script>
+"use strict";
+const runs=/*REPLAYS*/;
+const labels={"per-frame":"逐帧 SSB","first-anchor":"首锚向前预测","first-anchor-backfill":"首锚预测 + 回溯"};
+const $=id=>document.getElementById(id), chart=$("chart"), ctx=chart.getContext("2d");
+const fmt=(x,d=3)=>Number.isFinite(x)?x.toFixed(d):"—";
+const put=(id,s)=>$(id).textContent=s;
+let run,method="first-anchor-backfill",idx=0,plot;
+function current(){return run.methods[method]}
+function color(w){return w.status==="ok"?(w.prediction==="backfill"?"#4d59bd":"#008176"):w.status==="rejected"?"#bd591c":"#9aaab2"}
+function draw(){
+  const m=current(),rows=m.rows,key=$("metric").value,q=key==="quality";
+  const width=chart.clientWidth,height=chart.clientHeight,ratio=devicePixelRatio||1;
+  chart.width=width*ratio;chart.height=height*ratio;ctx.scale(ratio,ratio);
+  const left=42,right=width-14,top=18,bottom=height-36;
+  const values=rows.map(w=>key==="raw_ns"&&w.raw_ns!=null?w.raw_ns-m.timing.median:w[key]);
+  const limit=q?Math.max(.65,...values.map(x=>x||0)):Math.max(1,Math.ceil(Math.max(...values.map(x=>Math.abs(x||0)))));
+  const lo=q?0:-limit, x=i=>left+(right-left)*i/Math.max(1,rows.length-1);
+  const y=v=>bottom-(bottom-top)*(v-lo)/(limit-lo);
+  plot={left,right};
+  function line(x1,y1,x2,y2,stroke){ctx.strokeStyle=stroke;ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke()}
+  ctx.fillStyle="#536c78";ctx.font="12px Consolas,monospace";ctx.textAlign="right";
+  for(let i=0;i<=4;i++){
+    const n=lo+i*(limit-lo)/4;
+    line(left,y(n),right,y(n),"#dfe9e9");ctx.fillText(fmt(n,q?2:1),left-7,y(n)+4);
+  }
+  ctx.textAlign="center";
+  for(let i=0;i<=4;i++){const j=Math.round((rows.length-1)*i/4);ctx.fillText(String(j+1),x(j),bottom+24)}
+  if(q){
+    ctx.setLineDash([4,3]);line(left,y(m.gate),right,y(m.gate),"#ad501b");ctx.setLineDash([]);
+    ctx.fillStyle="#994515";ctx.textAlign="right";ctx.fillText("门限 "+fmt(m.gate,2),right,y(m.gate)-5);
+  }
+  line(x(idx),top-6,x(idx),bottom+5,"#213c4e");
+  rows.forEach((w,i)=>{
+    const v=values[i],cy=v==null?bottom+5:y(v);
+    ctx.fillStyle=v==null?"#9aaab2":color(w);
+    ctx.beginPath();ctx.arc(x(i),cy,i===idx?4.5:2.6,0,2*Math.PI);ctx.fill();
+    if(i===idx){ctx.beginPath();ctx.arc(x(i),cy,7,0,2*Math.PI);ctx.strokeStyle="#122f3c";ctx.stroke()}
+  });
+}
+function selectWindow(i){
+  const m=current();
+  idx=Math.min(Math.max(i,0),m.rows.length-1);
+  const w=m.rows[idx],a=run.alignment,measured=run.methods["per-frame"].rows[idx].predicted_file_sample;
+  $("slider").max=m.rows.length-1;$("slider").value=idx;
+  $("prev").disabled=!idx;$("next").disabled=idx===m.rows.length-1;
+  put("index",(idx+1)+" / "+m.rows.length);put("sfn","SFN "+w.sfn);
+  put("state",w.status==="ok"?(w.prediction==="backfill"?"回溯检出":"检出"):w.status==="rejected"?"拒绝":"未搜索");
+  $("state").style.color=w.status==="ok"||w.status==="rejected"?color(w):"#536c78";
+  let reason=method==="per-frame"?"由本帧实测 SSB 定位 PRS 搜索窗。":"由首个实测 SSB（SFN "+a.anchor_sfn+"）按周期预测 PRS。";
+  if(w.prediction==="backfill")reason="等待 SFN "+a.anchor_sfn+" 的 SSB 后回推。"+(w.predicted_ssb_sample<0?"本帧 SSB 早于录波起点。":"本帧没有实测 SSB。");
+  if(w.status==="no_ssb")reason=method==="per-frame"?"本帧没有实测 SSB，逐帧法跳过此窗。":"尚未获得首个 SSB，向前预测未覆盖此窗。";
+  if(w.status==="edge")reason="完整搜索窗超出录波边界，未使用截断的 IQ。";
+  if(w.status==="rejected")reason+=w.reason==="low_coherence"?"相干度低于 "+fmt(m.gate,2)+"。":"未通过检测判据（"+w.reason+"）。";
+  put("why",run.synthetic?reason.replaceAll("实测","模拟"):reason);
+  const fields=[[run.synthetic?"同帧模拟 SSB":"同帧实测 SSB",measured==null?"无":"有"],["预测 PRS 样点",w.predicted_file_sample??"—"],
+    ["PRS 相干度",fmt(w.quality,4)],["错 ID / 错时刻",w.controls.map(n=>fmt(n,4)).join(" / ")],
+    ["原始时延 / ns",fmt(w.raw_ns)],["PRS − SSB / ns",fmt(w.delta_ns)]];
+  $("detail").replaceChildren();
+  for(const [name,value] of fields){
+    const row=document.createElement("div");
+    for(const [tag,text] of [["dt",name],["dd",value]]){const item=document.createElement(tag);item.textContent=text;row.append(item)}
+    $("detail").append(row);
+  }
+  draw();
+}
+function render(){
+  run=runs[+$("run").value];
+  if(!run.methods[method])method="first-anchor";
+  $("methods").replaceChildren();
+  for(const [key,m] of Object.entries(run.methods)){
+    const b=document.createElement("button");
+    b.setAttribute("aria-pressed",String(key===method));
+    for(const [tag,text] of [["b",labels[key]],["span",[m.valid,m.searched,m.rows.length].join(" / ")],
+      ["small","检出 / 搜索 / 计划　·　σ "+fmt(m.timing?.stdev)+" ns"]]){
+      const item=document.createElement(tag);item.textContent=text;b.append(item);
+    }
+    b.onclick=()=>{method=key;render();$("methods").querySelector('[aria-pressed="true"]').focus()};
+    $("methods").append(b);
+  }
+  const m=current(),d=m.delta;
+  put("paired",d?d.n+" 对有效观测　·　差值中位数 "+fmt(d.median)+" ns　·　差值标准差 "+fmt(d.stdev)+" ns　·　另有 "+(m.valid-d.n)+" 个 PRS 缺少同帧 SSB":"无有效配对");
+  put("source",run.synthetic?"5G 测时实验　 /　合成 IQ 演示":"5G 测时实验　 /　离线结果");
+  const source=run.synthetic?"合成 IQ 与模拟 SSB 时标，未进行硬件测量":"会话 "+run.session+"　·　PPS 最大差 "+run.pps_ticks+" tick";
+  put("footer",source+"　·　两项负对照均零通过　·　页面只切换已计算的结果，不连接设备。");
+  selectWindow(idx);
+}
+runs.forEach((r,i)=>$("run").add(new Option(r.synthetic?"合成示例":"TX "+r.tx_gain_db+" / RX "+r.rx_gain_db+" dB　·　"+r.session.slice(0,6),i)));
+$("run").onchange=render;$("metric").onchange=draw;$("slider").oninput=e=>selectWindow(+e.target.value);
+$("prev").onclick=()=>selectWindow(idx-1);$("next").onclick=()=>selectWindow(idx+1);
+chart.onclick=e=>selectWindow(Math.round((e.offsetX-plot.left)/(plot.right-plot.left)*(current().rows.length-1)));
+render();new ResizeObserver(draw).observe(chart);
+</script>
+</html>

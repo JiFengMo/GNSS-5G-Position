@@ -1,6 +1,19 @@
 name: Build and test
 on: [push, pull_request]
 jobs:
+  prs-offline:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy
+      - name: Check PRS timing, backfill and synthetic replay without hardware
+        run: |
+          python -B src/5G/tests/test_prs_offline.py
+          cd src/5G/tools/prs20
+          python -B -m unittest -v test_estimate test_power_metrics test_paired_delay test_replay_demo
   linux:
     runs-on: ubuntu-24.04
     strategy:
