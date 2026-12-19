@@ -55,7 +55,8 @@ Object frame_json(const bds_b1c_nav_frame_t& f,double fs,uint64_t segment){
 struct Engine::Impl {
   struct Channel {
     Impl* owner=nullptr;int prn=0;bds_b1c_tracker_t* tracker=nullptr;bds_b1c_navigator_t* nav=nullptr;
-    std::deque<bds_b1c_tracking_epoch_t> rows; bds_b1c_nav_frame_t anchor{};
+    std::deque<bds_b1c_tracking_epoch_t> rows; bds_b1c_nav_frame_t anchor{},previous{};
+    bool have_previous=false;
     bool anchored=false,seen=false,reacquire=false;uint64_t generation=0,segment=0;
     std::vector<bds_b1c_tracking_epoch_t> pending_epochs;
     bool collect_failed=false;
@@ -93,7 +94,13 @@ struct Engine::Impl {
   static void frame_callback(const bds_b1c_nav_frame_t* f,void* context){
     auto& ch=*static_cast<Channel*>(context);auto& self=*ch.owner;
     self.emit("frame",frame_json(*f,self.o.fs,ch.segment));
-    if(f->ephemeris.valid){ch.anchor=*f;ch.anchored=true;++self.outer->frames;}
+    if(f->ephemeris.valid){
+      // A block can finish a new 18 s frame just after a scheduled SPP epoch.
+      // Only retain the prior frame from this uninterrupted tracking segment.
+      ch.have_previous=ch.anchored && ch.anchor.generation==f->generation;
+      if(ch.have_previous)ch.previous=ch.anchor;
+      ch.anchor=*f;ch.anchored=true;++self.outer->frames;
+    }
   }
   static void epoch_callback(const bds_b1c_tracking_epoch_t* r,void* context){
     auto& ch=*static_cast<Channel*>(context);auto e=*r;e.generation=ch.generation;ch.owner->accept(e);
@@ -187,7 +194,8 @@ struct Engine::Impl {
     for(auto& ch:c)if(ch.anchored&&!ch.rows.empty()){
       target=std::min(target,ch.rows.back().absolute_sample+ch.rows.back().sample_count-1);
       if(ch.anchor.absolute_sample>=first){first=ch.anchor.absolute_sample;week_candidate=int(ch.anchor.ephemeris.WN);}
-      available=std::max(available,ch.anchor.end_sample);++ready;
+      const auto& earliest=next_fix && ch.have_previous ? ch.previous : ch.anchor;
+      available=std::max(available,earliest.end_sample);++ready;
     }
     if(ready<4||target==UINT64_MAX)return;
     // Schedule on the nearest hardware sample; all time conversion retains fs.
@@ -197,20 +205,22 @@ struct Engine::Impl {
     for(;next_fix<=target;next_fix+=step){
       const uint64_t sample=next_fix;
       bds_b1c_spp_observation_t obs[63];bds_b1c_time_t times[63];const bds_b1c_tracking_epoch_t* records[63];
+      uint64_t anchor_end[63];
       size_t used=0;double max_time=-INFINITY;Array excluded;
       auto exclude=[&](int prn,const char* reason){excluded.push_back(Object{{"prn",prn},{"reason",reason}});};
       for(auto& ch:c){
         auto r=at(ch,sample);
         if(!r||!r->valid){if(ch.seen)exclude(ch.prn,"tracking_unavailable");continue;}
-        if(!ch.anchored||ch.anchor.end_sample>sample||ch.anchor.generation!=r->generation){exclude(ch.prn,"no_continuous_anchor");continue;}
-        const auto& e=ch.anchor.ephemeris;
+        const auto& anchor=ch.have_previous && ch.anchor.end_sample>sample ? ch.previous : ch.anchor;
+        if(!ch.anchored||anchor.end_sample>sample||anchor.generation!=r->generation){exclude(ch.prn,"no_continuous_anchor");continue;}
+        const auto& e=anchor.ephemeris;
         if(e.HS||e.DIF||e.SIF||e.AIF){exclude(ch.prn,"health_or_integrity");continue;}
         bds_b1c_time_t tx;bds_b1c_satellite_t sat;
-        if(bds_b1c_transmit_time(&ch.anchor,r,sample,o.fs,&tx)){exclude(ch.prn,"invalid_time_model");continue;}
+        if(bds_b1c_transmit_time(&anchor,r,sample,o.fs,&tx)){exclude(ch.prn,"invalid_time_model");continue;}
         int code=bds_b1c_satellite_state(&e,tx,o.max_age,&sat);
         if(code){exclude(ch.prn,code==-2?"stale_ephemeris":code==-4?"unsupported_geo":"invalid_satellite_model");continue;}
         if(have_xyz){double az,el;if(bds_b1c_azimuth_elevation(xyz,sat.ecef_m,&az,&el)||el<o.elevation){exclude(ch.prn,"below_elevation_mask");continue;}}
-        obs[used]={ch.prn,sat,0};times[used]=tx;records[used]=r;
+        obs[used]={ch.prn,sat,0};times[used]=tx;records[used]=r;anchor_end[used]=anchor.end_sample;
         max_time=std::max(max_time,(double(tx.week)-base_week)*604800+tx.tow_s);++used;
       }
       if(!std::isfinite(local)&&used>=4)local=max_time+o.offset_ms/1000;
@@ -230,12 +240,14 @@ struct Engine::Impl {
       }
       Array observations;
       for(size_t j=0;j<used;++j){double raw=obs[j].pseudorange_m,clock=obs[j].satellite.clock_correction_s;
-        observations.push_back(Object{{"prn",obs[j].prn},{"generation",counter(records[j]->generation)},{"epoch",counter(records[j]->epoch)},
+        Object detail{{"prn",obs[j].prn},{"generation",counter(records[j]->generation)},{"epoch",counter(records[j]->epoch)},
           {"absolute_sample",counter(sample)},{"used",int(!status)},{"raw_pseudorange_m",raw},{"satellite_clock_s",clock},
           {"clock_corrected_pseudorange_m",raw+clock*BDS_B1C_SPEED_OF_LIGHT},
           {"receiver_corrected_pseudorange_m",status?Json():Json(raw+clock*BDS_B1C_SPEED_OF_LIGHT-s.clock_correction_m)},
           {"elevation_deg",status?Json():Json(s.elevation_deg[j])},{"azimuth_deg",status?Json():Json(s.azimuth_deg[j])},
-          {"residual_m",status?Json():Json(s.residual_m[j])}});
+          {"residual_m",status?Json():Json(s.residual_m[j])}};
+        detail["anchor_end_sample"]=counter(anchor_end[j]);
+        observations.emplace_back(detail);
       }
       emit("position",{{"solution",result},{"observations",observations},{"exclusions",excluded}});
     }

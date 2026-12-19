@@ -8,9 +8,12 @@ typedef struct b1_radio b1_radio_t;
 typedef struct {
   const char *args,*clock_source,*time_source,*antenna;
   double sample_rate,frequency,bandwidth,gain,master_clock;
+  int require_unique;
 } b1_radio_options_t;
 typedef struct {
   char address[1024],board[128],antenna[128];
+  char clock_source[64],time_source[64],uhd_version[128];
+  double master_clock;
   double sample_rate,frequency,bandwidth,gain;
   int reference_locked,pps_detected; /* -1 reference sensor unavailable */
 } b1_radio_info_t;

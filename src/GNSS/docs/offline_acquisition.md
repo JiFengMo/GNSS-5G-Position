@@ -1,6 +1,6 @@
 # 北斗 B1C 离线基线与捕获
 
-本文记录可复现 MATLAB 基线和 C 端捕获。后续已增加 [连续跟踪](tracking.md)、[导航电文](navigation.md)、[定位](positioning.md) 和 [北斗离线 UI](../../../ui/gnss.md)。独立入口 `sh run_BDS_only.sh` 可调度完整离线链路，`--ui-only` 只查看结果；在线 USRP 尚未接入。
+本文记录可复现 MATLAB 基线和 C 端捕获。后续已增加 [连续跟踪](tracking.md)、[导航电文](navigation.md)、[定位](positioning.md) 和 [北斗离线 UI](../../../ui/gnss.md)。在完整工程中，`sh run_BDS_only.sh --offline` 调度文件处理，`--ui-only` 只查看结果。**无参数会启动实采。** 单机专用录波的校验与回放见[单台 B210 首测](single_b210.md)。
 
 本次真实 IQ 的详细捕获表、误差和测试记录见 [2026-10-20 验收结果](validation_2026-10-20.md)。
 
@@ -64,7 +64,7 @@ IQ='/mnt/d/My control center/3-实验室/通导一体化/CU-SDR-Collection-main/
 - 粗搜索上下界差值须为步长整数倍；细步长须整除粗步长。精搜范围为获胜粗频点 ± 一个粗步长，可能稍超出粗搜索上下界。
 - 返回码：0 有捕获；7 完成但没有捕获；2 参数错误；3 文件/内存错误；6 算法参数或输入无效。NaN/Inf IQ 会拒绝处理。
 
-`config/GNSS/bds_b1c.f` 仍是未来在线设备配置预留，C 工具使用命令行参数。`run_BDS_only.sh` 读取独立 `config/GNSS/offline.f` 并传递文件与采样参数；`run_5G_only.sh` 不启动北斗。
+`config/GNSS/bds_b1c.f` 用于原实时入口。只有指定 `--offline` 才读取 `config/GNSS/offline.f` 并传递文件与采样参数。该配置指向历史参考录波，与单机 B210 的采样率、中频和数据格式不同。
 
 ## 从原始参考重新建立 MATLAB 基线
 

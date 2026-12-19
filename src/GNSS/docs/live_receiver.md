@@ -1,5 +1,7 @@
 # 北斗 B210 实采接收链路
 
+**只有一台 B210 和天线、没有外部参考时，先看[单机录波与回放](single_b210.md)。** 用 `sh run_BDS_only.sh --single check` 检查内部时钟配置，不开设备。下文介绍原有连续实时入口，未指定参数会直接打开接收机。
+
 `sh run_BDS_only.sh` 默认构建并启动 `build/gnss-radio/src/GNSS/bds-b1c-live` 和北斗只读 UI，默认端口 8766。使用另一台 B210、外部 10 MHz/PPS，参数入口是主配置 `gnss_config` 指向的 `config/GNSS/bds_b1c.f`。5G 保持原有独立入口。
 
 ## 输入、算法与时间

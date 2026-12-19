@@ -1,6 +1,8 @@
 /* UHD C boundary keeps Boost/C++ UHD headers out of the DSP/UI build. */
 #include "uhd_b210.h"
+#include "b1c_capture_ticks.h"
 #include <uhd.h>
+#include <uhd/version.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +14,8 @@ struct b1_radio {
   uhd_sensor_value_handle sensor;
   double fs,last_pps_frac,last_pps_change;int64_t last_pps_full;
   int started,external_pps,external_reference,has_reference;
+  int finite_capture;
+  b1_capture_origin_t capture_origin;
 };
 // Errors belong to the calling RX/control thread.
 static _Thread_local char radio_error[1024];
@@ -29,6 +33,9 @@ int b1_radio_open(const b1_radio_options_t* o,b1_radio_info_t* info,b1_radio_t**
   if(!r){snprintf(error,error_size,"Cannot allocate UHD receiver");return -1;}
   CALL(uhd_string_vector_make(&devices));CALL(uhd_usrp_find(o->args,&devices));CALL(uhd_string_vector_size(devices,&count));
   if(!count){snprintf(radio_error,sizeof(radio_error),"No connected B210 matches device_args/serial; no fallback device selected");goto fail;}
+  if(o->require_unique && count!=1){
+    snprintf(radio_error,sizeof(radio_error),"Multiple radios match (%zu). Set serial in the single B210 configuration.",count);goto fail;
+  }
   CALL(uhd_string_vector_at(devices,0,info->address,sizeof(info->address)));
   fprintf(stderr,"BDS selected device: %s; clock_source=%s; time_source=%s\n",info->address,o->clock_source,o->time_source);
   /* Keep transport hints, while pinning the discovered first/matching radio. */
@@ -46,10 +53,17 @@ int b1_radio_open(const b1_radio_options_t* o,b1_radio_info_t* info,b1_radio_t**
   CALL(uhd_usrp_get_rx_rate(r->usrp,0,&info->sample_rate));r->fs=info->sample_rate;
   CALL(uhd_usrp_get_rx_freq(r->usrp,0,&info->frequency));CALL(uhd_usrp_get_rx_bandwidth(r->usrp,0,&info->bandwidth));
   CALL(uhd_usrp_get_rx_gain(r->usrp,0,"",&info->gain));CALL(uhd_usrp_get_rx_antenna(r->usrp,0,info->antenna,sizeof(info->antenna)));
+  if(o->require_unique){
+    r->finite_capture=1;
+    CALL(uhd_get_version_string(info->uhd_version,sizeof(info->uhd_version)));
+    CALL(uhd_usrp_get_master_clock_rate(r->usrp,0,&info->master_clock));
+    CALL(uhd_usrp_get_clock_source(r->usrp,0,info->clock_source,sizeof(info->clock_source)));
+    CALL(uhd_usrp_get_time_source(r->usrp,0,info->time_source,sizeof(info->time_source)));
+  }
   CALL(uhd_string_vector_make(&sensors));CALL(uhd_usrp_get_mboard_sensor_names(r->usrp,0,&sensors));CALL(uhd_string_vector_size(sensors,&count));
   for(size_t j=0;j<count;++j){char name[128];CALL(uhd_string_vector_at(sensors,j,name,sizeof(name)));if(!strcmp(name,"ref_locked"))r->has_reference=1;}
   r->external_reference=!strcmp(o->clock_source,"external");r->external_pps=!strcmp(o->time_source,"external");
-  if(r->has_reference){
+  if(r->has_reference && (!r->finite_capture || r->external_reference)){
     CALL(uhd_sensor_value_make(&r->sensor));bool locked=false;
     for(int j=0;j<30&&!*stop;++j){CALL(uhd_usrp_get_mboard_sensor(r->usrp,"ref_locked",0,&r->sensor));CALL(uhd_sensor_value_to_bool(r->sensor,&locked));if(locked)break;usleep(100000);}
     info->reference_locked=locked;
@@ -63,7 +77,9 @@ int b1_radio_open(const b1_radio_options_t* o,b1_radio_info_t* info,b1_radio_t**
     CALL(uhd_usrp_set_time_unknown_pps(r->usrp,0,0));
   }else CALL(uhd_usrp_set_time_now(r->usrp,0,0,0));
   if(*stop){snprintf(radio_error,sizeof(radio_error),"Receiver startup interrupted");goto fail;}
-  CALL(uhd_usrp_get_time_last_pps(r->usrp,0,&r->last_pps_full,&r->last_pps_frac));r->last_pps_change=monotonic_s();
+  if(!r->finite_capture || r->external_pps){
+    CALL(uhd_usrp_get_time_last_pps(r->usrp,0,&r->last_pps_full,&r->last_pps_frac));r->last_pps_change=monotonic_s();
+  }
   CALL(uhd_rx_streamer_make(&r->rx));CALL(uhd_rx_metadata_make(&r->metadata));
   size_t channel=0;uhd_stream_args_t stream={.cpu_format="fc32",.otw_format="sc16",.args="",.channel_list=&channel,.n_channels=1};
   CALL(uhd_usrp_get_rx_stream(r->usrp,&stream,r->rx));
@@ -80,6 +96,7 @@ int b1_radio_start(b1_radio_t* r){
   frac+=.2;if(frac>=1){++full;frac-=1;}
   uhd_stream_cmd_t cmd={.stream_mode=UHD_STREAM_MODE_START_CONTINUOUS,.stream_now=false,.time_spec_full_secs=full,.time_spec_frac_secs=frac};
   if(checked(r,uhd_rx_streamer_issue_stream_cmd(r->rx,&cmd)))return -1;
+  if(r->finite_capture)r->capture_origin=(b1_capture_origin_t){0};
   r->started=1;return 0;
 }
 int b1_radio_receive(b1_radio_t* r,bds5g_cf32_t* iq,size_t n,b1_radio_packet_t* p){
@@ -92,13 +109,19 @@ int b1_radio_receive(b1_radio_t* r,bds5g_cf32_t* iq,size_t n,b1_radio_packet_t* 
   bool timed=false;int64_t full;double frac;
   if(checked(r,uhd_rx_metadata_has_time_spec(r->metadata,&timed))||!timed){snprintf(radio_error,sizeof(radio_error),"RX block lacks hardware timestamp");return -1;}
   if(checked(r,uhd_rx_metadata_time_spec(r->metadata,&full,&frac)))return -1;
+  if(r->finite_capture){
+    if(b1_capture_tick(&r->capture_origin,r->fs,full,frac,&p->tick)){
+      snprintf(radio_error,sizeof(radio_error),"RX timestamp outside capture range");return -1;
+    }
+    return 0;
+  }
   long double tick=(long double)full*r->fs+(long double)frac*r->fs;
   if(!isfinite(tick)||tick<0||tick>(long double)UINT64_MAX-.5L){snprintf(radio_error,sizeof(radio_error),"RX timestamp out of range");return -1;}
   p->tick=(uint64_t)floorl(tick+.5L);return 0;
 }
 int b1_radio_clock(b1_radio_t* r,int* reference,int* pps){
   *reference=-1;*pps=0;
-  if(r->has_reference){bool value=false;if(checked(r,uhd_usrp_get_mboard_sensor(r->usrp,"ref_locked",0,&r->sensor))||checked(r,uhd_sensor_value_to_bool(r->sensor,&value)))return -1;*reference=value;}
+  if(r->sensor){bool value=false;if(checked(r,uhd_usrp_get_mboard_sensor(r->usrp,"ref_locked",0,&r->sensor))||checked(r,uhd_sensor_value_to_bool(r->sensor,&value)))return -1;*reference=value;}
   if(r->external_pps){int64_t full;double frac;if(checked(r,uhd_usrp_get_time_last_pps(r->usrp,0,&full,&frac)))return -1;
     if(full!=r->last_pps_full||frac!=r->last_pps_frac){r->last_pps_full=full;r->last_pps_frac=frac;r->last_pps_change=monotonic_s();}
     *pps=monotonic_s()-r->last_pps_change<2.5;

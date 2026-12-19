@@ -56,7 +56,7 @@ int main(int argc,char** argv){
       cursor=comma+1;
     }
     if(options.prns.empty())throw std::runtime_error("No PRNs selected");
-    b1_radio_options_t radio_options={device.c_str(),clock.c_str(),time.c_str(),antenna.c_str(),options.fs,options.rf_hz-options.if_hz,bandwidth,gain,master};
+    b1_radio_options_t radio_options={device.c_str(),clock.c_str(),time.c_str(),antenna.c_str(),options.fs,options.rf_hz-options.if_hz,bandwidth,gain,master,0};
     b1_radio_t* raw=nullptr;b1_radio_info_t info;char error[1024];
     if(b1_radio_open(&radio_options,&info,&raw,&interrupted,error,sizeof(error)))throw std::runtime_error(error);
     std::unique_ptr<b1_radio_t,decltype(&b1_radio_close)> radio(raw,b1_radio_close);
