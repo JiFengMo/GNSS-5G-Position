@@ -1,0 +1,22 @@
+{
+  "trial": "rtt40-reference",
+  "seed": 73541,
+  "distance_m": 1,
+  "hold_s": 2,
+  "speed_mps": 4,
+  "noise_rms": 120,
+  "dl_hw_ns": 46,
+  "ul_hw_ns": 28,
+  "base": {
+    "start_s": 0,
+    "cycles": 250,
+    "offset_ns": -82,
+    "ppm": 0.01
+  },
+  "terminal": {
+    "start_s": 1,
+    "cycles": 200,
+    "offset_ns": 110,
+    "ppm": -0.015
+  }
+}

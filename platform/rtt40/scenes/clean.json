@@ -1,0 +1,21 @@
+{
+  "trial": "rtt40-clean",
+  "seed": 20261222,
+  "distance_m": 12,
+  "speed_mps": 0,
+  "noise_rms": 0,
+  "dl_hw_ns": 0,
+  "ul_hw_ns": 0,
+  "base": {
+    "start_s": 0,
+    "cycles": 24,
+    "offset_ns": -40,
+    "ppm": 0
+  },
+  "terminal": {
+    "start_s": 0,
+    "cycles": 24,
+    "offset_ns": 120,
+    "ppm": 0
+  }
+}
