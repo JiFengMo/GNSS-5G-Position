@@ -13,7 +13,7 @@ static volatile std::sig_atomic_t interrupted=0;
 static void stop_signal(int){interrupted=1;}
 static std::map<std::string,std::string> arguments(int argc,char** argv){
   std::map<std::string,std::string> result;
-  for(int j=1;j<argc;++j){std::string key=argv[j];if(key=="--help"){std::cout<<"bds-b1c-live --device-args type=b200,serial=... --sample-rate HZ --clock-source external --time-source external --output-dir NEW_DIR --run-id ID [RF/loop options]\nRX-only; Ctrl+C stops streaming. No IQ-file fallback or transmit streamer.\n";std::exit(0);}if(key.rfind("--",0)!=0||j+1>=argc||result.count(key))throw std::runtime_error("Invalid/duplicate option: "+key);result[key]=argv[++j];}
+  for(int j=1;j<argc;++j){std::string key=argv[j];if(key=="--help"){std::cout<<"bds-b1c-live --device-args type=b200,serial=... --sample-rate HZ --clock-source external --time-source external --output-dir NEW_DIR --run-id ID [RF/loop options] [--fusion-observations 0|1]\nRX-only; Ctrl+C stops streaming. No IQ-file fallback or transmit streamer.\n";std::exit(0);}if(key.rfind("--",0)!=0||j+1>=argc||result.count(key))throw std::runtime_error("Invalid/duplicate option: "+key);result[key]=argv[++j];}
   return result;
 }
 int main(int argc,char** argv){
@@ -43,6 +43,9 @@ int main(int argc,char** argv){
     options.tracking.dll_bandwidth_hz=number("--dll-bandwidth",1);options.tracking.pll_bandwidth_hz=number("--pll-bandwidth",18);
     options.tracking.early_late_offset_chips=number("--early-late",.06);
     options.period_ms=number("--period-ms",200);options.elevation=number("--elevation-mask",5);
+    const double fusion=number("--fusion-observations",0);
+    if(fusion!=0&&fusion!=1)throw std::invalid_argument("--fusion-observations must be 0 or 1");
+    options.fusion_observations=fusion==1;
     if(!args.empty())throw std::runtime_error("Unknown option: "+args.begin()->first);
     if(options.fs<2046000||options.fs>1e8||queue_s<.1||queue_s>60||options.fs*queue_s*8>2.0*1024*1024*1024)throw std::runtime_error("Invalid sample rate/queue memory (maximum 2 GiB)");
     size_t cursor=0;while(cursor<list.size()){
@@ -71,7 +74,7 @@ int main(int argc,char** argv){
     Object run={{"schema",1},{"kind","b1c_live"},{"run_id",id},{"name",id},{"sample_rate_hz",options.fs},{"prns",prns},{"offline_retrospective",false},
       {"performance",Object{{"acquisition_threads",options.acquisition_threads},{"tracking_threads",options.tracking_threads},{"code_spectrum_cache",false}}},
       {"tracking",Object{{"if_hz",options.if_hz},{"pll_bandwidth_hz",options.tracking.pll_bandwidth_hz},{"dll_bandwidth_hz",options.tracking.dll_bandwidth_hz},{"early_late_offset_chips",options.tracking.early_late_offset_chips},{"quality_epochs",options.tracking.quality_epochs}}},
-      {"navigation",Object{{"ldpc_error_correction",false}}},{"positioning",Object{{"period_ms",options.period_ms},{"elevation_mask_deg",options.elevation},{"troposphere",options.tropo}}},
+      {"navigation",Object{{"ldpc_error_correction",false}}},{"positioning",Object{{"period_ms",options.period_ms},{"elevation_mask_deg",options.elevation},{"troposphere",options.tropo},{"fusion_observations",options.fusion_observations}}},
       {"device",Object{{"args",info.address},{"requested_args",device},{"requested_sample_rate_hz",radio_options.sample_rate},{"samples_per_code",options.fs*.01},{"rf_hz",options.rf_hz},{"tuned_hz",info.frequency},{"gain_db",info.gain},{"bandwidth_hz",info.bandwidth},{"antenna",info.antenna},{"clock_source",clock},{"time_source",time},{"reference_locked",reference},{"pps_detected",bool(info.pps_detected)}}}};
     Log log(directory,id,run);Queue queue(size_t(options.fs*queue_s));
     Engine engine(options,[&](const char* kind,const Object& data){log.emit(kind,data);});

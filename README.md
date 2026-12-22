@@ -1,5 +1,22 @@
 # 北斗—5G 融合定位工程
 
+## 实验平台与数据处理
+
+| 任务 | 入口 |
+|---|---|
+| 独立启动基站和终端，记录两端 IQ 后离线解算 40 MHz 双向 RTT | [RTT40 教程](platform/rtt40/README.md) · [Windows 离线工作台](platform/rtt40/RTT40-offline.cmd) |
+| 配置采集软件，运行模拟采集和双机配对 | [ToA Lab 平台](platform/README.md) · [采集操作手册](platform/docs/operations.md) |
+| 复算 5G、北斗、GPS 和 Galileo，进行标定和定位评估 | [分析工作台](platform/analysis/README.md) · [构建说明](platform/analysis/BUILD.md) |
+| 从北斗 B1C 历元和已标定的同步单站 NR 观测复现融合解算 | [融合示例](src/fusion/docs/sync.md) · [数据格式](src/fusion/docs/data_formats.md) |
+
+首次使用可以在工程根目录运行以下全合成示例。需要 Python 3.11 或更高版本和 NumPy，输出目录必须是新目录。程序分别生成两端的记录，再从文件解算，不打开 USRP。界面另需 PySide6。
+
+```sh
+python -B -X utf8 platform/rtt40/reproduce.py --out demo40-suite
+```
+
+RTT40 的双向数据和单向 NR 融合示例使用不同的输入格式。双向链路目前只通过离线验证。两次独立的单向录制不能拼成一轮 RTT。仓库提供源码、测试与合成场景，采集套件和分析端仍可分别打包。原始录波、设备标识、站点配置和实验结果请在本地保管。
+
 ## 5G 离线实验入口
 
 | 任务 | 入口 |
@@ -23,6 +40,11 @@ python -B src/5G/tools/nr_toa.py --signal srs --bandwidth-mhz 40 --out log/srs40
 ## 目录
 
 ```text
+platform/
+  acquisition/             双机采集、调度与桌面入口
+  analysis/                离线分析、标定与联合定位
+  data/                    原始记录审计、转换与导出
+  rtt40/                   PRS/SRS 双向测距与独立仿真
 config/
   config.f                 主配置：选择各模块的子配置
   5G/                      接收、锚点、PRS 等子配置及 anchors.csv
@@ -194,7 +216,9 @@ python3 ui/server.py --config config/config.f
 
 浏览器选择“记录回看”并载入 `[演示] demo-...jsonl`。演示不会进入实时源，也不代表射频或定位实测通过。完整启动、文件管理和检查方法见 [UI 使用说明](ui/README.md)，数据格式与扩展边界见 [监看协议](ui/protocol.md)。
 
-## 本版验证与边界
+## 早期接收机与浏览器验证记录
+
+以下记录对应原接收机和浏览器版本。新平台的验证范围见 [平台验收记录](platform/docs/acceptance.md)。
 
 - 本机 Windows/MinGW/Ninja 完成包含 GNSS、融合和监看模块的离线构建，10 项 CTest 通过；其中 UI 服务测试包含 7 个 Python 用例。
 - 4 项原算法测试（SSB 同步、SSB TOA、PRS TOA、解算）的输出与修改前基线逐字节一致。

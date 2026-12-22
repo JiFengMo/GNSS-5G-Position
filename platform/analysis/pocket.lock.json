@@ -1,0 +1,30 @@
+{
+  "upstream": "https://github.com/tomojitakasu/PocketSDR",
+  "commit": "23c91c732365a3668d303656de95a36e7604b58a",
+  "files": {
+    "LICENSE.txt": "39c288fca458c029c607ae8331b5923eb41f34a3f5eb4a4523917d4fbf2eba36",
+    "lib/RTKLIB/readme.txt": "79a8e48d9aaa6080ad441d42cab0124a2f063de0ecde8ac8cfa0b0e86d4c278a",
+    "lib/RTKLIB/src/ephemeris.c": "42834e31514fee8753c1d42ac54840708764d654c249878bf46fd9e9eb7a5623",
+    "lib/RTKLIB/src/ionex.c": "bf6f6a3cbb3ff546c4e590cc6650b424a5236cd5cbdbcacb6e0ae5f7a4b89fa5",
+    "lib/RTKLIB/src/pntpos.c": "f5b9c9a544218d9940e4fbd36613cd1fc44452325b0b8e51fb76c96a24f2978f",
+    "lib/RTKLIB/src/preceph.c": "83513f0e896beee74eab5c5cd6955c4837a0e27e15fd1e0abc9632837b78e3df",
+    "lib/RTKLIB/src/rcvraw.c": "f2f9fa236ac4a1d11372935c677f1e30ea307d5f8712f8e0d11a90cc3ab0e3ad",
+    "lib/RTKLIB/src/rtkcmn.c": "8195d7d5b03ecfe6ba4f111b77e5e01e99f97a14b28f0a1ad8b1ee9f484466f0",
+    "lib/RTKLIB/src/rtklib.h": "4fd12322abe7ab7c5e9d9bc98be60b04b1640daf2e9e72bcfc8f423814b0f2a4",
+    "lib/RTKLIB/src/sbas.c": "d8ea458b66913720c01694b90fd714edd3fdeb3b9026bff8385f96355d6c586a",
+    "lib/pocketfft/LICENSE.md": "a85ca13fdf90160b64a0698215868c13b74d835ad0a4e2ba44713b8c5058a056",
+    "lib/pocketfft/pocketfft.h": "98dca8085e349703cc87e392e385d8a92cc1f266d2bd635347cdd1056efc5192",
+    "lib/pocketfft/pocketfft_hdronly.h": "83b50ca5e36076892895e319d839a9791e6e3c9e1a59753bcd7fbef10535a3f5",
+    "lib/pocketfft/pocketfft_wrap.cpp": "80139289b784477f1eb45d31372a6b0ddee9184eea32dd5200083df0de14547c",
+    "src/pocket_sdr.h": "fc78ef2fe14124b261a5112a39b30ecf0f3cde5998d2e24ac149be9ac96cd764",
+    "src/sdr_ch.c": "7f0e05b3cc92592a68ee5624a4bd2cf8a99783dcea26620be9a4bb2aefeed048",
+    "src/sdr_cmn.c": "2d957584046823a990c6f33fbf58a6366a775469d7d551403c22bf73e6cf1fd9",
+    "src/sdr_code.c": "67169bf6b3964f7493d2b09930744c64cd1a791be361349ed445304eb94e93ab",
+    "src/sdr_code_gal.c": "fa5cbff267d5ff94e3157dbb6f044a83b7884e15bc782c8bcbaed18875a9dcd5",
+    "src/sdr_fec.c": "884ead2b40118d9b739deedbc29e0523fa4b67cd3fc803b2219aa3bcfabf5987",
+    "src/sdr_func.c": "789e59c1e65e9748413b453b3c8d30458ed66a018bb880108664ef3db7c71bdc",
+    "src/sdr_ldpc.c": "c60a744fa94565447d3edd94f2fe7fa67224d91c20c6acfed261cc3fe5a40cdc",
+    "src/sdr_nav.c": "4d7cf448b47ef0ed8ba1ef5caf62d20215fa58327690794608783dfc8d571ea5",
+    "src/sdr_nb_ldpc.c": "7a24a45876cb5ddc105e8110cbd70c8246c59bbcf441128c12b1f355e114c5fc"
+  }
+}

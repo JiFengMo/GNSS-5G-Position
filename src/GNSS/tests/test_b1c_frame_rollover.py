@@ -32,13 +32,10 @@ for prn, values in data["tracking"].items():
     records.extend(rows)
 records.sort(key=lambda r: int(r["absolute_sample"]) + int(r["sample_count"]))
 
-with tempfile.TemporaryDirectory() as tmp:
-    path = Path(tmp) / "rollover.csv"
-    with path.open("w", newline="") as out:
-        writer = csv.DictWriter(out, fieldnames=[*columns, "prn"], lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(records)
-    events = subprocess.run([core, str(path), str(fs)], capture_output=True, text=True, check=True)
+
+def check_rollover(path, *options):
+    mode = "fusion" if options else "SPP"
+    events = subprocess.run([core, str(path), str(fs), *options], capture_output=True, text=True, check=True)
     frames, positions = [], []
     for line in events.stdout.splitlines():
         obj = json.loads(line)
@@ -47,12 +44,24 @@ with tempfile.TemporaryDirectory() as tmp:
             frames.append(int(d["end_sample"]))
         if obj["kind"] == "position":
             positions.append(d)
-    assert len(frames) == 2 and len(positions) > 80
+    assert len(frames) == 2 and len(positions) > 80, (mode, frames, len(positions))
     last = positions[-1]
     target = int(last["solution"]["absolute_sample"])
-    assert last["solution"]["valid"] and 0 < frames[1] - target < .01 * fs, (frames, target)
+    assert last["solution"]["valid"] and 0 < frames[1] - target < .01 * fs, (mode, frames, target)
     late, = (o for o in last["observations"] if o["prn"] == 46)
-    assert late["used"] and int(late["anchor_end_sample"]) == frames[0] <= target
+    assert late["used"] and int(late["anchor_end_sample"]) == frames[0] <= target, mode
     samples = [int(p["solution"]["absolute_sample"]) for p in positions]
-    assert all(b - a == fs // 5 for a, b in zip(samples, samples[1:]))
-    print("PASS: 200 ms SPP cadence with a late frame and no future anchor")
+    assert all(b - a == fs // 5 for a, b in zip(samples, samples[1:])), mode
+    for sample, position in zip(samples, positions):
+        assert all(int(o["anchor_end_sample"]) <= sample for o in position["observations"]), (mode, sample)
+    print(f"PASS: {mode} retains 200 ms cadence with a late frame and no future anchor")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "rollover.csv"
+    with path.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=[*columns, "prn"], lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(records)
+    check_rollover(path)
+    check_rollover(path, "--fusion-observations")

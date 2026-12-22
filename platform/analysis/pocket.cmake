@@ -1,0 +1,45 @@
+# Private, opt-in. See pocket.lock.json for the unmodified external sources.
+set(TOA_POCKET_ROOT "" CACHE PATH "Optional local PocketSDR source tree for offline GPS/Galileo")
+if(TOA_POCKET_ROOT)
+  find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+  set(ps "${CMAKE_CURRENT_BINARY_DIR}/pocket")
+  set(prep "${CMAKE_CURRENT_SOURCE_DIR}/pocket_prepare.py")
+  set(lockfile "${CMAKE_CURRENT_SOURCE_DIR}/pocket.lock.json")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${prep}" "${lockfile}")
+  execute_process(COMMAND "${Python3_EXECUTABLE}" -I -B "${prep}" "${TOA_POCKET_ROOT}" "${ps}"
+                  RESULT_VARIABLE prep_result OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT prep_result STREQUAL "0")
+    message(FATAL_ERROR "Verify the separate PocketSDR source snapshot before building")
+  endif()
+  set(pr "${ps}/lib/RTKLIB/src")
+  add_library(l1_reference STATIC
+    "${ps}/lib/pocketfft/pocketfft_wrap.cpp"
+    "${ps}/src/sdr_ch.c" "${ps}/src/sdr_cmn.c" "${ps}/src/sdr_code.c" "${ps}/src/sdr_code_gal.c"
+    "${ps}/src/sdr_func.c" "${ps}/src/sdr_nav.c" "${ps}/src/sdr_fec.c" "${ps}/src/sdr_ldpc.c" "${ps}/src/sdr_nb_ldpc.c"
+    "${pr}/rtkcmn.c" "${pr}/rcvraw.c" "${pr}/ephemeris.c" "${pr}/pntpos.c"
+    "${pr}/preceph.c" "${pr}/ionex.c" "${pr}/sbas.c")
+  target_include_directories(l1_reference SYSTEM PUBLIC "${ps}/src" "${ps}/lib/pocketfft" "${pr}")
+  target_compile_definitions(l1_reference PRIVATE POCKETFFT_NO_MULTITHREADING)
+  if(WIN32)
+    target_compile_definitions(l1_reference PUBLIC WIN32 NOMINMAX)
+    target_link_libraries(l1_reference PUBLIC winmm)
+  else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(l1_reference PUBLIC Threads::Threads m)
+  endif()
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(l1_reference PRIVATE -ffunction-sections -fdata-sections -fno-strict-aliasing)
+  endif()
+  add_executable(toa-l1 l1.cpp)
+  target_link_libraries(toa-l1 PRIVATE Qt6::Core l1_reference)
+  target_compile_definitions(toa-l1 PRIVATE TOA_POCKET_REVISION="${revision}")
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+    target_link_options(toa-l1 PRIVATE -Wl,--gc-sections)
+  endif()
+  add_dependencies(research toa-l1)
+  if(TEST private_5g)
+    add_test(NAME private_l1 COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+      "${CMAKE_CURRENT_SOURCE_DIR}/test_l1.py" $<TARGET_FILE:toa-capture> $<TARGET_FILE:toa-l1>)
+    set_tests_properties(private_l1 PROPERTIES TIMEOUT 240 ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
+  endif()
+endif()

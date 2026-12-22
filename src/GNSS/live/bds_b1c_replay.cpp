@@ -17,7 +17,7 @@ int main(int argc,char** argv){try{
     std::string key=argv[j];
     if(key=="--help"){
       std::cout<<"bds-b1c-replay --input IQ --output-dir NEW_DIR [--input-format ci8|cf32] [--sample-rate HZ] [--if HZ] [--seconds S] [--prns LIST]\n"
-        "  [--acquisition-threads N] [--tracking-threads N] [--paced 0|1] [--lossless 0|1] [--queue-seconds S] [--chunk-samples N]\n"
+        "  [--acquisition-threads N] [--tracking-threads N] [--paced 0|1] [--lossless 0|1] [--queue-seconds S] [--chunk-samples N] [--fusion-observations 0|1]\n"
         "  [--doppler-min HZ] [--doppler-max HZ] [--doppler-step HZ] [--fine-step HZ] [--threshold VALUE]\n"
         "  [--dll-bandwidth HZ] [--pll-bandwidth HZ] [--early-late CHIPS] [--period-ms MS] [--elevation-mask DEG]\n"
         "Defaults: 4.092 Msps, IF 0, all PRNs, 1/1 threads, paced=0, lossless=0, queue=16 s, chunk=65536, Doppler +/-8000/250/25 Hz.\n"
@@ -33,6 +33,9 @@ int main(int argc,char** argv){try{
   const std::string input=text("--input",""),directory=text("--output-dir",""),format=text("--input-format","cf32"),list=text("--prns","1-63");
   if(input.empty()||directory.empty()||(format!="ci8"&&format!="cf32"))throw std::invalid_argument("Input/output/format required");
   Options options;options.fs=number("--sample-rate",4092000);options.if_hz=number("--if",0);
+  const double fusion=number("--fusion-observations",0);
+  if(fusion!=0&&fusion!=1)throw std::invalid_argument("--fusion-observations must be 0 or 1");
+  options.fusion_observations=fusion==1;
   options.acquisition_threads=integer("--acquisition-threads",1,63);options.tracking_threads=integer("--tracking-threads",1,63);
   const unsigned chunk=integer("--chunk-samples",65536,1000000);
   const double seconds=number("--seconds",0),queue_s=number("--queue-seconds",16),pace=number("--paced",0);
@@ -122,6 +125,7 @@ int main(int argc,char** argv){try{
   Object summary={{"sample_rate_hz",options.fs},{"input_format",format},{"input",input},{"if_hz",options.if_hz},
     {"lossless",lossless==1},{"dll_bandwidth_hz",tracking.dll_bandwidth_hz},{"pll_bandwidth_hz",tracking.pll_bandwidth_hz},
     {"early_late_offset_chips",tracking.early_late_offset_chips},{"period_ms",options.period_ms},{"elevation_mask_deg",options.elevation},
+    {"fusion_observations",options.fusion_observations},
     {"signal_s",double(limit)/options.fs},{"wall_s",wall},{"engine_s",engine_s},{"paced",pace==1},
     {"signal_per_wall",queue.dropped_samples.load()?Json():Json(double(limit)/options.fs/wall)},
     {"acquisition_threads",options.acquisition_threads},{"tracking_threads",options.tracking_threads},{"chunk_samples",chunk},

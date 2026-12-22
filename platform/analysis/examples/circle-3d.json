@@ -1,0 +1,28 @@
+{
+  "demo": "circle",
+  "origin": [
+    40,
+    116,
+    50
+  ],
+  "seed": 20261219,
+  "interval_s": 0.2,
+  "epochs": 300,
+  "radius_m": 15,
+  "period_s": 60,
+  "base_enu": [
+    0,
+    0,
+    3.5
+  ],
+  "lever_flu_m": [
+    0.8,
+    0.2,
+    -0.1
+  ],
+  "sat_noise_m": 0.8,
+  "sat_sigma_m": 0.8,
+  "ground_noise_m": 0.25,
+  "ground_sigma_m": 0.25,
+  "dimensions": 3
+}

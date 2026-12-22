@@ -7,7 +7,7 @@ struct channel {
   struct record *records; size_t count,capacity;
   struct anchor *anchors; size_t anchors_count,anchors_capacity;
 };
-struct options { double fs,period_ms,elevation,offset_ms,max_age; int tropo; };
+struct options { double fs,period_ms,elevation,offset_ms,max_age; int tropo,fusion_observations; };
 static int add_record(struct channel *c,const struct record *r)
 {
   if (c->count==c->capacity) {
@@ -148,7 +148,8 @@ static int process(struct channel *channels,const struct options *o,FILE *soluti
     if (e->absolute_sample+e->sample_count>end) end=e->absolute_sample+e->sample_count;
     ++ready;
   }
-  if (ready<4||first==UINT64_MAX||first+1>=end) return 0;
+  const int minimum=o->fusion_observations?3:4;
+  if (ready<minimum||first==UINT64_MAX||first+1>=end) return 0;
   ++first; uint64_t count=(end-first)/step;
   if (count>10000000) return -1;
   for (uint64_t index=0;index<count;++index) {
@@ -181,7 +182,8 @@ static int process(struct channel *channels,const struct options *o,FILE *soluti
       if (t>max_time) max_time=t;
       ++used;
     }
-    if (!isfinite(local)&&used>=4) local=max_time+o->offset_ms/1000;
+    /* Only a provisional common time. SPP still requires four satellites. */
+    if (!isfinite(local)&&used>=(size_t)minimum) local=max_time+o->offset_ms/1000;
     double before=local;
     for (size_t j=0;j<used;++j) {
       double t=((double)times[j].week-base_week)*604800+times[j].tow_s;
@@ -225,12 +227,13 @@ static void usage(const char *p)
       "  --start-offset-ms N        Initial clock guess, default 68.802; jointly solved\n"
       "  --max-ephemeris-age S      Default 7200, orbit and clock\n"
       "  --no-tropo                 Disable MATLAB's fixed-atmosphere correction\n"
+      "  --fusion-observations      Export raw observations with three satellites, no three-satellite SPP\n"
       "Outputs solutions.csv, observations.csv, exclusions.csv, run.json.\n"
       "Offline retrospective SPP; MEO/IGSO, no ionosphere/RAIM.\n",p);
 }
 int main(int argc,char **argv)
 {
-  struct options o={0,200,5,68.802,7200,1};
+  struct options o={0,200,5,68.802,7200,1,0};
   const char *tracking=NULL,*navigation=NULL,*directory=NULL;
   struct channel *channels=calloc(63,sizeof(*channels));
   FILE *solutions=NULL,*observations=NULL,*excluded=NULL,*meta=NULL;
@@ -240,6 +243,7 @@ int main(int argc,char **argv)
     const char *name=argv[j];
     if (!strcmp(name,"--help")) { usage(argv[0]); free(channels); return 0; }
     if (!strcmp(name,"--no-tropo")) { o.tropo=0; continue; }
+    if (!strcmp(name,"--fusion-observations")) { o.fusion_observations=1; continue; }
     if (j+1>=argc) goto invalid;
     const char *value=argv[++j];
     if (!strcmp(name,"--tracking-dir")) tracking=value;
@@ -280,9 +284,10 @@ done:
     fputs(",\n  \"navigation_directory\": ",meta); csv_json_string(meta,navigation);
     fprintf(meta,",\n  \"sample_rate_hz\": %.17g,\n  \"period_ms\": %.17g,\n  \"elevation_mask_deg\": %.17g,\n"
       "  \"start_offset_ms\": %.17g,\n  \"max_ephemeris_age_s\": %.17g,\n  \"troposphere\": %s,\n"
-      "  \"ionosphere\": false,\n  \"offline_retrospective\": true,\n  \"epochs\": %llu,\n"
+      "  \"ionosphere\": false,\n  \"offline_retrospective\": true,\n  \"fusion_observations\": %s,\n  \"epochs\": %llu,\n"
       "  \"valid_fixes\": %llu,\n  \"complete\": %s,\n  \"status_code\": %d\n}\n",o.fs,o.period_ms,
-      o.elevation,o.offset_ms,o.max_age,o.tropo?"true":"false",total,fixes,error?"false":"true",error);
+      o.elevation,o.offset_ms,o.max_age,o.tropo?"true":"false",o.fusion_observations?"true":"false",
+      total,fixes,error?"false":"true",error);
     if (csv_close(meta)) error=3;
     fprintf(stderr,"B1C SPP: %llu/%llu valid fixes\n",fixes,total);
   }

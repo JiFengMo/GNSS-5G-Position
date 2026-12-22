@@ -108,6 +108,22 @@ class PositionCLI(unittest.TestCase):
         self.run_cli()
         self.assertEqual(rows(self.output / "solutions.csv"), [])
 
+    def test_three_satellite_observations_without_spp(self):
+        for file in self.tracking.glob("*.csv"):
+            file.unlink()
+        self.write_fixture(select={23, 27, 28})
+        self.run_cli("--fusion-observations")
+        solutions = rows(self.output / "solutions.csv")
+        obs = rows(self.output / "observations.csv")
+        self.assertTrue(solutions)
+        self.assertTrue(all(row["status"] == "insufficient_satellites" for row in solutions))
+        self.assertEqual(len(obs), 3 * len(solutions))
+        self.assertTrue(all(row["used"] == "0" and float(row["raw_pseudorange_m"]) > 0
+                            and math.isnan(float(row["receiver_corrected_pseudorange_m"])) for row in obs))
+        for row in obs:
+            corrected = float(row["raw_pseudorange_m"]) + 299792458 * float(row["satellite_clock_s"])
+            self.assertAlmostEqual(float(row["clock_corrected_pseudorange_m"]), corrected, places=6)
+
     def test_frame_tracking_identity_and_crc_rejection(self):
         path = self.tracking / "prn_23.csv"
         text = path.read_text()

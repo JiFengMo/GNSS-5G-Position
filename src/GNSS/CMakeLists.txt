@@ -71,5 +71,11 @@ if(BDS5G_BUILD_TESTS)
     add_test(NAME b1c_position_cli COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_b1c_position_cli.py"
       "$<TARGET_FILE:bds-b1c-position>" "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/b1c_position_matlab.json.gz")
+    if(BDS5G_BUILD_5G AND BDS5G_BUILD_FUSION)
+      add_test(NAME fusion_epoch_pipeline COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/src/fusion/tests/test_epoch_pipeline.py"
+        "$<TARGET_FILE:bds5g-positioning>" "$<TARGET_FILE:bds-b1c-position>" "$<TARGET_FILE:replay_toa_iq>")
+        set_tests_properties(fusion_epoch_pipeline PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
   endif()
 endif()

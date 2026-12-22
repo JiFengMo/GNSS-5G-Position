@@ -77,7 +77,8 @@ def report(replay_dir: Path, first_tick=None) -> dict:
                     append("observations.csv", dict(obs, hardware_tick=tick, time_s=s["time_s"], index=s["index"]),
                            "index absolute_sample hardware_tick time_s prn generation anchor_end_sample used raw_pseudorange_m "
                            "satellite_clock_s clock_corrected_pseudorange_m receiver_corrected_pseudorange_m "
-                           "elevation_deg azimuth_deg residual_m")
+                           "transmit_week transmit_time_s satellite_x_m satellite_y_m satellite_z_m "
+                           "troposphere_m elevation_deg azimuth_deg residual_m")
                 if s["valid"]:
                     if s["satellites"] < 4 or not 0 <= s["time_s"] <= duration:
                         raise ValueError("有效解的卫星数或时间无效")

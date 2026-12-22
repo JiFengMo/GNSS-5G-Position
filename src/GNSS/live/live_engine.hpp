@@ -27,6 +27,7 @@ struct Options {
   double fs=4092000,if_hz=0,rf_hz=1575420000;
   double period_ms=200,elevation=5,offset_ms=68.802,max_age=7200;
   bool tropo=true;
+  bool fusion_observations=false;
   unsigned acquisition_threads=1,tracking_threads=1;
   bds_b1c_acquisition_options_t acquisition{};
   bds_b1c_tracking_options_t tracking{};

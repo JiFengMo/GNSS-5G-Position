@@ -1,0 +1,17 @@
+[
+  {
+    "job": "circle-3d.json"
+  },
+  {
+    "job": "circle-2d.json"
+  },
+  {
+    "job": "circle-mask.json"
+  },
+  {
+    "job": "circle-weight.json"
+  },
+  {
+    "job": "static-3d.json"
+  }
+]

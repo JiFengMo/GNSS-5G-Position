@@ -1,0 +1,12 @@
+# Python 3.11.9
+PySide6-Essentials==6.12.1
+colorama==0.4.6
+h5py==3.16.0
+numpy==2.4.6
+packaging==26.4
+pycrate==0.7.11
+pyinstaller==6.22.3
+pyqtgraph==0.14.0
+scipy==1.17.1
+shiboken6==6.12.1
+sigmf==1.14.0

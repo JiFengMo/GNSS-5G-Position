@@ -36,8 +36,9 @@ static void iq_stream_test(double fs){
   }
 }
 int main(int argc,char** argv){try{
-  if(argc==3){
+  if(argc==3||(argc==4&&std::string(argv[3])=="--fusion-observations")){
     Options o;o.fs=std::stod(argv[2]);o.prns={23,25,27,28,37,43,46};
+    o.fusion_observations=argc==4;
     Engine engine(o,[](const char* kind,const Object& data){std::cout<<Json(Object{{"kind",kind},{"data",data}}).dump()<<'\n';});
     std::ifstream file(argv[1]);check(bool(file),"Cannot open epoch vectors");std::string line;std::getline(file,line);auto names=split(line);std::map<std::string,size_t> columns;
     for(size_t j=0;j<names.size();++j)columns[names[j]]=j;

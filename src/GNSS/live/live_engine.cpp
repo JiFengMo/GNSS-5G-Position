@@ -197,7 +197,8 @@ struct Engine::Impl {
       const auto& earliest=next_fix && ch.have_previous ? ch.previous : ch.anchor;
       available=std::max(available,earliest.end_sample);++ready;
     }
-    if(ready<4||target==UINT64_MAX)return;
+    const unsigned minimum=o.fusion_observations?3U:4U;
+    if(ready<minimum||target==UINT64_MAX)return;
     // Schedule on the nearest hardware sample; all time conversion retains fs.
     uint64_t step=uint64_t(std::llround(o.fs*o.period_ms/1000));
     if(!next_fix){base_week=week_candidate;uint64_t base=first+1;next_fix=base+(available>base?(available-base+step-1)/step:0)*step;}
@@ -223,7 +224,7 @@ struct Engine::Impl {
         obs[used]={ch.prn,sat,0};times[used]=tx;records[used]=r;anchor_end[used]=anchor.end_sample;
         max_time=std::max(max_time,(double(tx.week)-base_week)*604800+tx.tow_s);++used;
       }
-      if(!std::isfinite(local)&&used>=4)local=max_time+o.offset_ms/1000;
+      if(!std::isfinite(local)&&used>=minimum)local=max_time+o.offset_ms/1000;
       else if(std::isfinite(local)&&last_fix)local+=double(sample-last_fix)/o.fs;
       double before=local;last_fix=sample;
       for(size_t j=0;j<used;++j)obs[j].pseudorange_m=(before-((double(times[j].week)-base_week)*604800+times[j].tow_s))*BDS_B1C_SPEED_OF_LIGHT;
@@ -242,6 +243,9 @@ struct Engine::Impl {
       for(size_t j=0;j<used;++j){double raw=obs[j].pseudorange_m,clock=obs[j].satellite.clock_correction_s;
         Object detail{{"prn",obs[j].prn},{"generation",counter(records[j]->generation)},{"epoch",counter(records[j]->epoch)},
           {"absolute_sample",counter(sample)},{"used",int(!status)},{"raw_pseudorange_m",raw},{"satellite_clock_s",clock},
+          {"satellite_x_m",obs[j].satellite.ecef_m[0]},{"satellite_y_m",obs[j].satellite.ecef_m[1]},
+          {"satellite_z_m",obs[j].satellite.ecef_m[2]},{"troposphere_m",status?Json():Json(s.troposphere_m[j])},
+          {"transmit_week",int(times[j].week)},{"transmit_time_s",times[j].tow_s},
           {"clock_corrected_pseudorange_m",raw+clock*BDS_B1C_SPEED_OF_LIGHT},
           {"receiver_corrected_pseudorange_m",status?Json():Json(raw+clock*BDS_B1C_SPEED_OF_LIGHT-s.clock_correction_m)},
           {"elevation_deg",status?Json():Json(s.elevation_deg[j])},{"azimuth_deg",status?Json():Json(s.azimuth_deg[j])},

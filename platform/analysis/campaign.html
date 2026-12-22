@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-__DIGEST__'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>ToA Lab · 测距复核</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#122e38;--sub:#4d6870;--quiet:#eef4f3;--line:#d6e3e1;--highlight:#087a70;--accent:#c95224;--blue:#3459a1;--bg:#f2f6f5}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 "Segoe UI","Microsoft YaHei UI","Noto Sans CJK SC",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#102e39;color:white;border-bottom:3px solid #28b9a6}
+main,.bar{max-width:1310px;padding:0 34px;margin:auto}
+.bar,.flex,nav,.options,.tools,.lead,.pane,.read,.foot{display:flex;align-items:center;gap:14px}
+.bar{min-height:62px}
+.brand{display:inline-flex;align-items:center;gap:10px;letter-spacing:.02em;font-size:20px}
+nav{margin-left:auto;gap:24px}
+nav a{color:#d9edee;text-decoration:none;font-size:14px}
+a:hover,button:hover{text-decoration:underline;text-underline-offset:4px}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #edaa1e;outline-offset:3px}
+main{padding-bottom:40px}
+.lead{justify-content:space-between;margin:22px 0 16px}
+h1,h2,h3,p{margin:0}
+h1{font-size:28px;font-weight:680}
+h2{font-size:21px;font-weight:650}
+h3{font-size:16px}
+small,.sub,.foot,p{color:var(--sub);font-size:14px}
+.mono,.tag,.num{font-family:Consolas,"SFMono-Regular",monospace}
+.tag{color:#175957;background:#dff2ed;font-size:13px;border:1px solid #c6e5dd;padding:5px 12px;border-radius:6px;white-space:nowrap}
+.warning{color:#934315;background:#fff1e3;border-color:#f1d3b8}
+.grid{display:grid;gap:13px;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:15px}
+.card,section{background:white;border:1px solid var(--line);border-radius:12px;box-shadow:0 2px 2px #0f554007}
+.card{padding:14px 19px}
+.card h3{display:flex;gap:8px;align-items:center;font-size:15px}
+.dot:before{content:"";width:9px;height:9px;background:var(--highlight);border-radius:2px;flex-shrink:0}
+.card:nth-child(1) .dot:before{background:var(--blue)}
+.card:nth-child(n+3) .dot:before{background:#94501d}
+.big{font:600 29px/1.48 "Segoe UI",sans-serif;letter-spacing:-.02em}
+.big span{font-size:19px;font-weight:400;color:var(--sub)}
+.barline{height:4px;background:#e2e9e8;border-radius:2px;overflow:hidden;margin:7px 0}
+.barline i{display:block;height:100%;background:var(--highlight)}
+section{padding:20px 24px;margin-bottom:17px;scroll-margin:14px}
+.pane,.read,.lead,.options,.tools,.foot{justify-content:space-between;flex-wrap:wrap}
+.options{gap:10px;justify-content:flex-start}
+label{color:var(--sub);font-size:14px;display:inline-flex;align-items:center;gap:8px}
+select,button,input{font:inherit;color:var(--ink);padding:6px 10px;min-height:37px;border:1px solid #b9cecb;background:#fff;border-radius:6px;cursor:pointer}
+button{font-weight:600;font-size:14px}
+button:hover,tbody tr:focus-within{background:#eff9f6}
+button.primary{background:var(--highlight);color:white;border-color:var(--highlight)}
+button:disabled{opacity:.45;cursor:default}
+select{max-width:100%;font-weight:500}
+input[type=range]{accent-color:var(--highlight);padding:0;flex:auto;min-width:55px}
+.read{margin:16px 0 10px;background:#f3f8f7;border-radius:8px;padding:12px 20px;gap:16px}
+.read b{display:block;font-size:22px;line-height:1.35;font-weight:650}
+.read small{font-size:13px}
+.hint{display:flex;align-items:baseline;gap:10px;padding:9px 0 0;flex-wrap:wrap}
+.hint strong{font-weight:600;color:#11655e}
+.chart{width:100%;margin:8px 0;position:relative}
+.chart svg{display:block;width:100%;overflow:visible}
+.chart svg text{font-family:"Segoe UI","Microsoft YaHei UI","Noto Sans CJK SC",sans-serif;font-size:13px;fill:#476169}
+.chart svg .strong{fill:var(--ink);font-weight:600}
+.chart svg .warn{fill:#aa451e}
+svg .target{cursor:pointer;outline-offset:1px}
+svg .target:hover rect,svg .target:focus rect{fill:#ddf4ed}
+.legend{display:flex;gap:16px;flex-wrap:wrap;margin:10px 0;color:#466068;font-size:13px}
+.legend i{display:inline-block;width:10px;height:10px;vertical-align:middle;margin:-2px 5px 0 0;border-radius:2px}
+details{margin-top:12px}
+summary{font-weight:600;cursor:pointer;color:#19675e}
+.wrap{overflow:auto;max-height:470px;border:1px solid var(--line);border-radius:8px;margin-top:12px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;text-align:right}
+td,th{padding:8px 12px;border-bottom:1px solid #e8efed}
+th{color:#32565e;background:#eef5f4;position:sticky;top:0;font-weight:600;z-index:1}
+td:first-child,th:first-child,td.left{text-align:left}
+tr:last-child td{border:0}
+tr:nth-child(even){background:#fafcfb}
+td button{padding:2px 10px;min-height:30px;color:var(--highlight);border-color:#cbe2de}
+.active-row{box-shadow:inset 4px 0 var(--highlight);background:#eaf7f3!important}
+.bad{color:#a1431a!important;font-weight:600}
+.good{color:var(--highlight)}
+.dim{color:#63787e}
+.wrap .explain{text-align:left;white-space:normal;min-width:232px;font-size:13px;line-height:1.5}
+.note{font-size:14px;background:#f1f6f6;padding:11px 15px;border-left:3px solid #579d95;border-radius:3px;margin:12px 0;color:#38545c;line-height:1.75}
+.empty{min-height:150px;display:grid;place-items:center;background:#f8faf9;border-radius:9px;margin-top:15px;padding:22px}
+#cursor{display:grid;grid-template-columns:1.1fr 1.25fr repeat(4,1fr);gap:9px;background:#f3f8f7;padding:12px 15px;border-radius:8px}
+#cursor small,#cursor b{display:block;overflow-wrap:anywhere}
+#cursor b{font-size:15px;font-weight:600}
+#runPlot{touch-action:pan-y}
+#runPlot svg{cursor:crosshair}
+#sliderRow{display:flex;gap:12px;align-items:center}
+#step{min-width:68px;text-align:center}
+.rule{border:0;border-top:1px solid var(--line);margin:18px 0}
+#logFoot{margin-top:9px}
+.foot{margin:10px 0;padding:10px;gap:4px;font-size:13px}
+.foot code{overflow-wrap:anywhere;font-size:12px}
+[hidden]{display:none!important}
+@media(max-width:880px){main,.bar{padding-left:16px;padding-right:16px}.grid{grid-template-columns:repeat(2,1fr)}section{padding:17px}#cursor{grid-template-columns:repeat(3,1fr)}nav{gap:14px}.options{width:100%}.read{padding:12px}.card{padding:12px 14px}#runPlot{margin-bottom:0}}
+@media(max-width:570px){body{font-size:14px}.brand{font-size:16px;gap:6px}.brand svg{width:22px}.bar{gap:8px;min-height:54px}nav{gap:12px}nav a{font-size:13px}nav .hideNarrow,.hideNarrow{display:none}main,.bar{padding-left:10px;padding-right:10px}.lead{margin:15px 4px 10px;gap:9px}h1{font-size:23px}h2{font-size:18px}.big{font-size:24px}.big span{font-size:16px}.grid{gap:8px}.card{padding:10px 12px}.card h3{font-size:14px}.card small{font-size:12px}section{padding:13px}.read{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.read b{font-size:19px}#cursor{grid-template-columns:repeat(2,minmax(0,1fr))}.pane{gap:8px}label{width:100%;justify-content:space-between}select{max-width:79%;font-size:14px}.tools,.legend{gap:8px}.tools button{padding:5px 8px}#sliderRow{gap:6px}.chart svg text{font-size:12px}.options{gap:6px}.wrap{max-height:365px}.tag{font-size:12px}#step{min-width:50px}.foot code{word-break:break-all}}
+@media print{td button{display:inline!important;border:0;background:none}body{background:white;color:black}nav,.tools,button,#sliderRow{display:none}main{padding:0}section,.grid{break-inside:avoid;box-shadow:none}.wrap{max-height:none;overflow:visible}details:not([open]){display:none}#ledger{break-inside:auto}.foot{font-size:10px}table{font-size:8px;white-space:normal}td,th{padding:2px}.wrap .explain{min-width:0;font-size:8px}}
+</style></head>
+<body>
+<header><div class="bar"><strong class="brand"><svg width="36" height="28" viewBox="0 0 36 28" aria-hidden="true"><path d="M1 16h6l3-9 5 17 6-22 5 17 3-6h6" fill="none" stroke="#6cdeca" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>ToA Lab</strong><small class="hideNarrow" style="color:#b6cdcf">内部实验记录</small><nav><a href="#repeat">跨次比较</a><a href="#run">逐窗复核</a><a href="#ledger" id="navLog">台账</a></nav></div></header>
+<main>
+<div class="lead"><div><h1>5G 测距复核</h1><p id="scope"></p></div><span class="tag warning">未标定 · 时延单位 ns</span></div>
+<noscript>请在本地允许此文件的内嵌脚本，或查阅同一份复核结果的 CSV 表。</noscript>
+<div class="grid" id="cards"></div>
+<section id="repeat">
+<div class="pane"><h2>固定增益下的跨次比较</h2><div class="options"><label>分组<select id="group"></select></label><label>指标<select id="metric"></select></label></div></div>
+<div class="read" id="summary"></div>
+<div class="legend"><span><i style="background:#087a70"></i>每轮中位数</span><span><i style="background:#9bcac4"></i>上下各一倍轮内样本标准差</span><span>点选一轮查看窗口</span></div>
+<div id="repeatPlot" class="chart"></div>
+<p id="scale"></p>
+<details id="groupMore"><summary>每轮数值与统计规则</summary><div class="wrap" id="groupRows"></div>
+<p class="note">按装置、模板、序列、收发增益和声明距离分组。只在完整、恒增益且无对照误检的记录间比较。每轮中位数权重相同。未填距离时无法证明真实距离相同。标准差仅统计有数值的有效窗，极差为各轮中位数最大值减最小值。敏感性对照不应用于距离补偿。</p></details>
+</section>
+<section id="run">
+<div class="pane"><h2>逐窗复核</h2><div class="options"><label>试次<select id="trial"></select></label><label>序列<select id="series"></select></label></div></div>
+<div class="hint"><strong id="runStatus"></strong><p id="runMeta"></p></div>
+<div class="legend"><span><i style="background:#087a70"></i>主峰</span><span><i style="background:#3459a1"></i>相位斜率</span><span><i style="background:#9a5b9d"></i>首径</span><span><i style="background:#eab76e"></i>增益过渡或未知</span><span><i style="background:#c95224"></i>缺测</span></div>
+<div class="tools" id="curves"></div>
+<div id="runPlot" class="chart"></div>
+<div id="sliderRow"><button id="previous" aria-label="上一窗">←</button><input type="range" id="seek" min="0" step="1" aria-label="选择复核窗口"><button id="next" aria-label="下一窗">→</button><span id="step" class="mono"></span></div>
+<div id="cursor" aria-live="polite"></div>
+<div id="why" class="note"></div>
+<div class="tools"><button id="missing">下个缺测窗</button><button id="transition">下个增益过渡窗</button><button id="tie">回到所选分组</button></div>
+<details id="detail"><summary>增益区间与逐窗明细</summary><div id="gains" class="wrap"></div>
+<div class="tools" id="pages" style="margin-top:12px"><button id="prevPage">上一页</button><span id="detailStatus"></span><button id="nextPage">下一页</button></div>
+<div id="rows" class="wrap"></div></details>
+</section>
+<section id="ledger">
+<div class="pane"><h2>全部尝试</h2><div class="options"><label>筛选<select id="kind"><option value="all">全部</option><option value="paired">有双端复核结果</option><option value="rx">只接收或内存测试</option><option value="flag">异常与缺口</option></select></label></div></div>
+<p id="logFoot"></p><div class="wrap" id="history"></div>
+<p class="note">发射列为已确认突发数与提交数。回执全到仍可能提前中止。停机列区分事后确认无活动和程序正常释放。丢样按设备样本计，“—”表示未提供。人为暂停接收的轮次单列说明。编号按钮可跳到相应的复核结果。</p>
+</section>
+<section><h2>读数说明</h2>
+<div class="hint"><p>采集后独立解码。主峰、相位斜率和首径各自保留可用性。首窗追检和外推属于附加结果。SRS 五周期按中央事件标时，尾部不足五个时保留失败原因。同一试次的不同处理方法不能累加为独立样本。</p>
+<p>有效率按完整记录统计，失败和提前中止记录在逐窗页和台账中保留。设备启动时延、滤波器和传播环境都可能影响读数。当前报告不输出绝对距离。</p></div></section>
+<div class="foot" id="proof"></div>
+</main><script type="application/json" id="data">__PAYLOAD__</script><script>__SCRIPT__</script></body></html>
