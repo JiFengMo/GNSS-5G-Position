@@ -93,6 +93,8 @@ def decode_sib1_rach(data):
         "pdsch-ConfigCommon": dl_bwp.get("pdsch-ConfigCommon"),
         "initialUplinkBWP": bwp.get("genericParameters"),
         "pusch-ConfigCommon": bwp.get("pusch-ConfigCommon"),
+        "pucch-ConfigCommon": bwp.get("pucch-ConfigCommon"),
+        "useInterlacePUCCH-PUSCH-r16": bwp.get("useInterlacePUCCH-PUSCH-r16"),
         "n-TimingAdvanceOffset": common.get("n-TimingAdvanceOffset"),
         "frequencyShift7p5khz": ul.get("frequencyInfoUL", {}).get("frequencyShift7p5khz"),
         "frequencyInfoUL": ul.get("frequencyInfoUL"),

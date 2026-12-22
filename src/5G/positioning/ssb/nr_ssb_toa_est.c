@@ -1,8 +1,57 @@
 #include "nr_pos_api.h"
+#include "nr_ssb_fft.h"
 
 #include <limits.h>
 #include <math.h>
 #include <string.h>
+
+/* Single dominant path with an independent unknown complex gain per symbol.
+ * Eliminating these gains leaves sum_s |sum_k H[s,k] exp(j2pi k df t)|^2 / N_s.
+ * Empty REs carry zero weight. The zero padding samples the same likelihood
+ * more densely, it does not increase the physical bandwidth. */
+int nr_ssb_delay_profile(const nr_chest_t *h, nr_cir_t *profile)
+{
+  enum { bins = 4096 };
+  static __thread cf32_t envelope[bins];
+  static __thread nr_ssb_fft_sample_t spectrum[bins];
+  static __thread double power[bins];
+  if (!h || !h->h_ls || !h->valid_re || !profile ||
+      h->n_re < NR_SSB_RE_ROWS * NR_SSB_RE_COLS) return -1;
+  memset(power, 0, sizeof(power));
+  for (unsigned s = 0; s < NR_SSB_RE_ROWS; ++s) {
+    unsigned count = 0;
+    memset(spectrum, 0, sizeof(spectrum));
+    for (int rel = 0; rel < NR_SSB_RE_COLS; ++rel) {
+      const unsigned i = s * NR_SSB_RE_COLS + rel;
+      if (!h->valid_re[i]) continue;
+      const cf32_t v = h->h_ls[i];
+      if (!isfinite(v.r) || !isfinite(v.i)) return -1;
+      /* Reverse the subcarrier index for the positive-sign delay sum. */
+      const int k = rel - NR_SSB_RE_COLS / 2;
+      spectrum[(bins - k) % bins] = (nr_ssb_fft_sample_t){v.r, v.i};
+      ++count;
+    }
+    if (count < 2) continue;
+    nr_ssb_fft_forward(spectrum, bins);
+    for (unsigned i = 0; i < bins; ++i) {
+      const double r = spectrum[i].r, q = spectrum[i].i;
+      power[i] += (r*r + q*q) / count;
+    }
+  }
+  double peak = 0, sum = 0;
+  for (unsigned i = 0; i < bins; ++i) {
+    const double magnitude = sqrt(power[i]);
+    envelope[i] = (cf32_t){(float)magnitude, 0};
+    sum += magnitude;
+    if (magnitude > peak) peak = magnitude;
+  }
+  /* A flat profile (e.g. one nonzero tone) carries no timing information. */
+  if (!isfinite(sum) || peak <= (sum / bins) * (1.0 + 1e-10)) return -1;
+  *profile = (nr_cir_t){.cir = envelope, .cir_len = bins,
+      .bin_width_s = 1.0 / (bins * 1000.0 * nr_v0_get_ssb_scs_khz()),
+      .peak_metric = (float)(peak / (sum / bins))};
+  return 0;
+}
 
 int nr_toa_find_integer_peak(const nr_cir_t *cir, int *peak_idx)
 {

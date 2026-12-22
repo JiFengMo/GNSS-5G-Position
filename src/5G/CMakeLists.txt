@@ -28,14 +28,21 @@ target_link_libraries(decode_ulsch_llr PRIVATE nr_positioning)
 add_executable(nr-config-check tools/nr_config_check.c)
 target_link_libraries(nr-config-check PRIVATE nr_positioning)
 if(BDS5G_BUILD_TESTS)
-  foreach(name ssb_sync ssb_toa ssb_timing sib1_dci sib1_pdsch prs_toa solver provider_select config_router log_paths monitor)
+  foreach(name ssb_sync ssb_toa ssb_first_path ssb_lpf ssb_timing sib1_dci sib1_pdsch prs_toa solver provider_select config_router log_paths monitor)
     add_executable(test_${name} tests/test_${name}.c)
     target_link_libraries(test_${name} PRIVATE nr_positioning)
     add_test(NAME nr_${name} COMMAND test_${name})
   endforeach()
   if(Python3_Interpreter_FOUND)
+    add_test(NAME nr_prs_offline COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prs_offline.py")
+    set_tests_properties(nr_prs_offline PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME nr_replay_sib1 COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_replay_sib1.py" $<TARGET_FILE:replay_toa_iq>)
+    add_test(NAME nr_ssb_one_way COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ssb_one_way.py" $<TARGET_FILE:replay_toa_iq>)
+    add_test(NAME nr_oai_toa_bench COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_oai_toa_bench.py" $<TARGET_FILE:replay_toa_iq>)
     add_test(NAME nr_prach_occasion COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prach_occasion.py")
     add_test(NAME nr_msg1_iq COMMAND "${Python3_EXECUTABLE}"
@@ -51,6 +58,42 @@ if(BDS5G_BUILD_TESTS)
     add_test(NAME nr_srs_toa_sim COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srs_toa_sim.py")
     set_tests_properties(nr_srs_toa_sim PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME nr_srs_positioning COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_srs_positioning.py")
+    set_tests_properties(nr_srs_positioning PROPERTIES SKIP_RETURN_CODE 77)
+    foreach(name sounding_vectors sounding_loopback toa_estimators)
+      add_test(NAME nr_${name} COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${name}.py")
+      set_tests_properties(nr_${name} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c "import numpy"
+                    RESULT_VARIABLE nr_numpy_status OUTPUT_QUIET ERROR_QUIET)
+    if(nr_numpy_status EQUAL 0)
+      foreach(name prs20 srs_ul20)
+        add_test(NAME nr_${name} COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+          -s "${CMAKE_CURRENT_SOURCE_DIR}/tools/${name}" -p "test_*.py")
+      endforeach()
+      if(Python3_VERSION VERSION_GREATER_EQUAL "3.10")
+        add_test(NAME nr_toa_profiles COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nr_toa.py")
+      endif()
+    endif()
+    # Optional site-specific kits are kept outside the portable offline suite.
+    foreach(name prs_downlink receive_prs srs_rx_radio srs_uplink srs_tx estimate_ul)
+      if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${name}.py")
+        add_test(NAME nr_${name} COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${name}.py")
+        set_tests_properties(nr_${name} PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
+    endforeach()
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux"
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/oai_prs20/test_prs20.py"
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pilot_prs.py")
+      add_test(NAME nr_oai_prs20 COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/oai_prs20/test_prs20.py")
+      add_test(NAME nr_pilot_prs COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pilot_prs.py")
+    endif()
   endif()
   set_tests_properties(nr_config_router PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 endif()

@@ -1,4 +1,5 @@
 #include "nr_pos_api.h"
+#include "positioning/ssb/nr_pbch_frontend.h"
 
 #include <limits.h>
 #include <math.h>
@@ -96,6 +97,94 @@ static int check_boundaries(void)
   return 0;
 }
 
+/* Sparse pilots, arbitrary phase per symbol, and deliberately invalid
+ * unobserved REs. A shift of the analysis window must cancel in the sum. */
+static int check_profile(void)
+{
+  enum { n = NR_SSB_RE_ROWS * NR_SSB_RE_COLS };
+  cf32_t ls[n];
+  uint8_t valid[n];
+  nr_chest_t h = {.h_ls = ls, .valid_re = valid, .n_re = n};
+  nr_cir_t profile;
+  const double offsets[] = {-1.51, -.51, -.49, -.01, 0, .01, .49, .51, 1.51};
+  for (unsigned scs = 15; scs <= 30; scs += 15) {
+    nr_v0_set_ssb_scs_khz(scs);
+    const double fs = 15360000;
+    for (unsigned d = 0; d < sizeof(offsets)/sizeof(*offsets); ++d) {
+      for (int window = -2; window <= 2; ++window) {
+        for (int i = 0; i < n; ++i) {
+          const int s = i / 240, k = i % 240 - 120;
+          valid[i] = (!(s % 2) && k >= -64 && k <= 62) ||
+                     (s && (s != 2 || k < -72 || k >= 72) && k % 4 == 0);
+          const double phase = s * 1.57 + s*s * .3 -
+                               2*M_PI*k*scs*1000.0*(offsets[d] - window) / fs;
+          ls[i] = valid[i] ? (cf32_t){(float)cos(phase), (float)sin(phase)} :
+                             (cf32_t){NAN, NAN};
+        }
+        int peak;
+        double frac, delay;
+        CHECK(nr_ssb_delay_profile(&h, &profile) == 0);
+        CHECK(nr_toa_find_integer_peak(&profile, &peak) == 0);
+        CHECK(nr_toa_refine_fractional(&profile, peak, &frac) == 0);
+        CHECK(nr_toa_cir_delay_samples(&profile, peak, frac, fs, &delay) == 0);
+        CHECK(fabs(delay + window - offsets[d]) < 0.0002);
+      }
+    }
+  }
+  ls[56].r = NAN;
+  CHECK(nr_ssb_delay_profile(&h, &profile) != 0);
+  memset(ls, 0, sizeof(ls));
+  CHECK(nr_ssb_delay_profile(&h, &profile) != 0);
+  ls[56].r = 1;
+  CHECK(nr_ssb_delay_profile(&h, &profile) != 0);
+  h.n_re--;
+  CHECK(nr_ssb_delay_profile(&h, &profile) != 0);
+  return 0;
+}
+
+static int check_reconstruction(void)
+{
+  /* Independent py3gpp nrBCH vector: PCI/SSB/HRF 0, SFN 1018, MIB
+   * 0x7f608c. Flip G[11]=5 before CRC to set k_SSB MSB, then apply
+   * nrPBCHPRBS(0,0,864). The 24-bit MIB alone cannot reproduce this. */
+  const uint8_t packed[] = {
+    0xa0, 0x0a, 0xa7, 0x41, 0xeb, 0xbc, 0xda, 0xc2, 0x34, 0x87, 0xfd, 0x72,
+    0xb6, 0xfa, 0x06, 0x33, 0x9e, 0xc4, 0x93, 0x14, 0x1f, 0xcd, 0xa1, 0x13,
+    0xd5, 0x48, 0xc2, 0x9d, 0xb8, 0x32, 0x92, 0xb6, 0xe9, 0x1c, 0x93, 0xd4,
+    0xb9, 0x36, 0x98, 0x53, 0xc3, 0xc6, 0x10, 0xd7, 0xc9, 0x09, 0x26, 0x4e,
+    0x1f, 0x28, 0x66, 0xb9, 0xe0, 0x5c, 0xc1, 0x3b, 0xe5, 0x3e, 0x0d, 0x6a,
+    0x89, 0x91, 0x9f, 0xf6, 0xa2, 0x10, 0xa3, 0x63, 0xce, 0x28, 0x90, 0xa4,
+    0x26, 0xeb, 0xcf, 0xdf, 0xb4, 0xe1, 0x49, 0xb9, 0xbb, 0x46, 0xf4, 0xa2,
+    0x0c, 0xef, 0x15, 0x1e, 0xc1, 0x26, 0xea, 0x56, 0xd6, 0x0c, 0x4f, 0x96,
+    0xd6, 0x8c, 0xfb, 0x97, 0x3f, 0x10, 0xcc, 0xec, 0xad, 0xef, 0xf2, 0x5f
+  };
+  float llr[864];
+  uint8_t encoded[864];
+  nr_sync_state_t sync = {.pbch_lmax = 8};
+  CHECK(sizeof(packed) * 8 == 864);
+  for (unsigned i = 0; i < 864; ++i)
+    llr[i] = (packed[i/8] & (128U >> (i%8))) ? -8.0f : 8.0f;
+  CHECK(nr_pbch_bch_decode(llr, 864, &sync) == 0);
+  CHECK(sync.sfn == 1018 && sync.mib_payload == 0x7f608c && sync.mib.ssb_subcarrier_offset_msb);
+  CHECK(!sync.pbch_ref_valid);
+  sync.pbch_ok = sync.pbch_ref_valid = 1;
+  sync.pbch_ref_tick = UINT64_C(10000000000000001);
+  CHECK(nr_pbch_reencode(&sync, encoded) == 864);
+  for (unsigned i = 0; i < 864; ++i) CHECK(encoded[i] == (llr[i] < 0));
+  nr_chest_t h;
+  nr_ssb_grid_t grid = {.valid = 1};
+  for (int step = -1; step <= 1; ++step) {
+    CHECK(nr_ssb_timing_ls(&grid, &sync, sync.pbch_ref_tick + step, &h) == 0);
+    unsigned count = 0;
+    for (unsigned i = 0; i < h.n_re; ++i) count += h.valid_re[i];
+    CHECK(count == (step == 0 ? 830U : 398U));
+  }
+  memset(llr, 0, sizeof(llr));
+  CHECK(nr_pbch_bch_decode(llr, 864, &sync) != 0);
+  CHECK(!sync.pbch_ref_valid && nr_pbch_reencode(&sync, encoded) < 0);
+  return 0;
+}
+
 static int check_provider(void)
 {
   c16_t iq[8192] = {{0}};
@@ -115,7 +204,7 @@ static int check_provider(void)
     sync.cum_tracking_shift_samp = window;
     CHECK(nr_ssb_provider.extract_meas(NULL, &block, &sync, &meas) == 0);
     const double measured = (double)((int64_t)meas.rx_ts_int - (int64_t)block.ts_first) + meas.rx_ts_frac;
-    CHECK(fabs(measured - insertion) < 1.5); /* Existing 240-bin interpolation limit. */
+    CHECK(fabs(measured - insertion) < 0.1);
     CHECK(!meas.valid);
   }
   memset(iq, 0, sizeof(iq));
@@ -178,6 +267,8 @@ int main(void)
         for (int shift = -1; shift <= 1; ++shift)
           CHECK(check_single_path(scs, rates[r], bins[d], shift) == 0);
   CHECK(check_boundaries() == 0);
+  CHECK(check_profile() == 0);
+  CHECK(check_reconstruction() == 0);
   CHECK(check_provider() == 0);
   CHECK(check_timestamps() == 0);
   nr_v0_set_ssb_scs_khz(30);

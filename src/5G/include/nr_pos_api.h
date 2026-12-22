@@ -214,6 +214,12 @@ int nr_ssb_pbch_prepare_frontend(const nr_ssb_grid_t *grid,
                                  float *llr);
 
 /* ssb_toa_est */
+int nr_ssb_delay_profile(const nr_chest_t *h, nr_cir_t *profile);
+int nr_ssb_first_path(const nr_chest_t *h, double fs_hz, double main_samp,
+                      nr_ssb_path_fit_t *fit);
+/* Optional borrowed LS view expires at the next SSB channel estimate on this thread. */
+int nr_ssb_measure_peak(const nr_iq_block_t *blk, const nr_sync_state_t *sync,
+                        nr_toa_meas_t *meas, nr_chest_t *ls, double *main_samp);
 int nr_toa_find_integer_peak(const nr_cir_t *cir, int *peak_idx);
 int nr_toa_refine_fractional(const nr_cir_t *cir, int peak_idx, double *frac);
 int nr_toa_cir_delay_samples(const nr_cir_t *cir, int peak_idx, double frac,

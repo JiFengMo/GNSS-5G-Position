@@ -2,6 +2,7 @@
 #include "nr_pos_api.h"
 #include "nr_log_paths.h"
 #include "nr_monitor.h"
+#include "nr_pbch_frontend.h"
 
 #include <errno.h>
 #include <math.h>
@@ -147,7 +148,7 @@ static void ssb_dump_candidate_iq(const nr_toa_ue_t *ue,
     return;
   }
 
-  snprintf(base, sizeof(base),
+  const int written = snprintf(base, sizeof(base),
            "%s/%s_seq%02u_ts%llu_cf%.0f_fs%.0f_pci%u_ssb%u_pss%03u_dmrs%03u",
            dir,
            tag ? tag : "ssb",
@@ -159,6 +160,10 @@ static void ssb_dump_candidate_iq(const nr_toa_ue_t *ue,
            (unsigned)sync->ssb_index,
            (unsigned)lroundf(sync->pss_metric * 1000.0f),
            (unsigned)lroundf(sync->pbch_metric * 1000.0f));
+  /* A truncated name could overwrite a different diagnostic capture. */
+  if (written < 0 || (size_t)written >= sizeof(base)) {
+    return;
+  }
   snprintf(iq_path, sizeof(iq_path), "%s.c16", base);
   snprintf(meta_path, sizeof(meta_path), "%s.meta.txt", base);
 
@@ -383,6 +388,8 @@ static int ssb_track(void *ctx, const nr_iq_block_t *blk, nr_sync_state_t *sync)
     return -1;
   }
 
+  /* Tracking by itself does not validate a new PBCH payload. */
+  sync->pbch_ref_valid = 0U;
   if (nr_ssb_track_cfo(blk, sync) != 0) {
     sync->locked = 0;
     return -1;
@@ -398,10 +405,9 @@ static int ssb_track(void *ctx, const nr_iq_block_t *blk, nr_sync_state_t *sync)
   return 0;
 }
 
-static int ssb_extract_meas(void *ctx, const nr_iq_block_t *blk,
-                            const nr_sync_state_t *sync, nr_toa_meas_t *meas)
+int nr_ssb_measure_peak(const nr_iq_block_t *blk, const nr_sync_state_t *sync,
+                        nr_toa_meas_t *meas, nr_chest_t *ls, double *main_samp)
 {
-  (void)ctx;
   if (!blk || !sync || !meas) {
     return -1;
   }
@@ -414,7 +420,6 @@ static int ssb_extract_meas(void *ctx, const nr_iq_block_t *blk,
   nr_ssb_window_t win;
   nr_ssb_grid_t grid;
   nr_chest_t h;
-  nr_chest_full_t hf;
   nr_cir_t cir;
   int peak_idx = 0;
   double frac = 0.0;
@@ -426,14 +431,15 @@ static int ssb_extract_meas(void *ctx, const nr_iq_block_t *blk,
   if (nr_ssb_demod(blk, &win, sync->cfo_hz, &grid) != 0) {
     return -1;
   }
-  if (nr_ssb_ls_estimate(&grid, sync, &h) != 0) {
+  if (blk->ts_first > UINT64_MAX - win.start_samp ||
+      nr_ssb_timing_ls(&grid, sync, blk->ts_first + win.start_samp, &h) != 0) {
     return -1;
   }
-  if (nr_ssb_interp_channel(&h, &hf) != 0) {
-    return -1;
+  if (nr_monitor_capturing()) {
+    nr_chest_full_t hf;
+    if (nr_ssb_interp_channel(&h, &hf) == 0) nr_monitor_channel(&hf);
   }
-  nr_monitor_channel(&hf);
-  if (nr_ssb_build_cir(&hf, &cir) != 0) {
+  if (nr_ssb_delay_profile(&h, &cir) != 0) {
     return -1;
   }
   if (nr_toa_find_integer_peak(&cir, &peak_idx) != 0) {
@@ -449,7 +455,16 @@ static int ssb_extract_meas(void *ctx, const nr_iq_block_t *blk,
   }
   meas->peak_metric = cir.peak_metric;
   meas->quality = (cir.peak_metric > 1.0f) ? fminf(cir.peak_metric / 8.0f, 1.0f) : 0.0f;
+  if (ls) *ls = h;
+  if (main_samp) *main_samp = delay_samp;
   return 0;
+}
+
+static int ssb_extract_meas(void *ctx, const nr_iq_block_t *blk,
+                            const nr_sync_state_t *sync, nr_toa_meas_t *meas)
+{
+  (void)ctx;
+  return nr_ssb_measure_peak(blk, sync, meas, NULL, NULL);
 }
 
 static int ssb_dump_trace(void *ctx)

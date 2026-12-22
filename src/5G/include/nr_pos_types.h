@@ -275,6 +275,9 @@ typedef struct {
   uint8_t redundancy_version;
   uint8_t system_info_indicator;
   uint8_t tb_scaling;
+  uint8_t harq_process_number;
+  uint8_t pucch_resource_indicator;
+  uint8_t harq_feedback_timing_indicator;
   uint16_t reserved_bits;
   float mean_abs_llr;
   float max_abs_llr;
@@ -382,7 +385,7 @@ typedef struct {
   uint8_t pbch_ok;
   uint8_t pbch_confirmed; /* PBCH gate confirmation status (for lock consistency). */
   uint8_t mib_ok;         /* True only when a real PBCH/MIB decode has completed. */
-  uint32_t mib_payload;   /* Reserved for future decoded MIB payload bits. */
+  uint32_t mib_payload;   /* Decoded BCCH-BCH message, without the extra PBCH bits. */
   nr_mib_info_t mib;
   float pbch_metric;
   float pbch_metric_second;
@@ -405,6 +408,11 @@ typedef struct {
   uint16_t pci_hyp[NR_MAX_PCI_HYPS];
   int16_t pci_hyp_delta[NR_MAX_PCI_HYPS];
   float pci_hyp_metric[NR_MAX_PCI_HYPS];
+  /* CRC-checked scrambled BCH payload, including all extra bits. Only the
+   * exact SSB from which it was decoded can use it as a timing reference. */
+  uint32_t pbch_scrambled;
+  uint64_t pbch_ref_tick;
+  uint8_t pbch_ref_valid;
 } nr_sync_state_t;
 
 typedef struct {
@@ -436,6 +444,16 @@ typedef struct {
   uint32_t n_re;
 } nr_chest_t;
 
+/* Residual samples about the FFT window. On fallback first_samp equals
+ * main_samp, and late_samp has no physical interpretation. */
+typedef struct {
+  double main_samp, first_samp, late_samp;
+  double gain_db, amplitude_ratio, coherence, separation_samp;
+  unsigned re_count;
+  int used;
+  const char *reason;
+} nr_ssb_path_fit_t;
+
 typedef struct {
   cf32_t *h_full;
   uint8_t *valid_re;
@@ -445,7 +463,7 @@ typedef struct {
 typedef struct {
   cf32_t *cir;
   uint32_t cir_len;
-  uint8_t os_factor;
+  uint8_t os_factor; /* Zero for a nonintegral ratio. Use bin_width_s for timing. */
   double bin_width_s; /* CIR delay grid spacing; not generally 1 / RX sample rate. */
   float peak_metric;
 } nr_cir_t;

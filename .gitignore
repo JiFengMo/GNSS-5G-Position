@@ -2,6 +2,17 @@
 /build/
 /log/
 /output/
+/RTT40-results/
+/demo40/
+/demo40-suite/
+**/rtt-plan.json
+**/rtt-result.json
+**/capture.sha256
+**/capture.json
+**/events.jsonl
+**/clock.json
+**/observations.csv
+**/windows.csv
 /tmp/
 *.log
 /build-*/

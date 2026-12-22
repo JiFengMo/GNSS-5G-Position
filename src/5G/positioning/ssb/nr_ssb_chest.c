@@ -1,4 +1,5 @@
 #include "nr_pos_api.h"
+#include "nr_pbch_frontend.h"
 #include "openair1/PHY/NR_UE_ESTIMATION/filt16a_32.h"
 
 #include <math.h>
@@ -192,10 +193,8 @@ float nr_ssb_pbch_dmrs_corr_metric(const nr_ssb_grid_t *grid,
   uint16_t dmrs_rel[144];
   uint8_t dmrs_sym[144];
   const uint8_t v = (uint8_t)(pci & 3U);
-  double cumul_r = 0.0;
-  double cumul_i = 0.0;
+  double projection = 0.0;
   double rx_pow = 0.0;
-  double ref_pow = 0.0;
 
   if (!grid || !grid->valid) {
     return -1.0f;
@@ -211,6 +210,7 @@ float nr_ssb_pbch_dmrs_corr_metric(const nr_ssb_grid_t *grid,
   for (uint8_t sym = 1U; sym <= 3U; sym++) {
     double sym_r = 0.0;
     double sym_i = 0.0;
+    double ref_pow = 0.0;
     for (uint32_t m = 0U; m < 144U; m++) {
       if (dmrs_sym[m] != sym) {
         continue;
@@ -224,11 +224,13 @@ float nr_ssb_pbch_dmrs_corr_metric(const nr_ssb_grid_t *grid,
       rx_pow += (double)y.r * (double)y.r + (double)y.i * (double)y.i;
       ref_pow += (double)xr * (double)xr + (double)xi * (double)xi;
     }
-    cumul_r += sym_r;
-    cumul_i += sym_i;
+    /* Rank with the same independent per-symbol gains as the demapper.
+     * Complex summation across symbols can cancel a correct hypothesis. */
+    if (ref_pow > 0.0) {
+      projection += (sym_r * sym_r + sym_i * sym_i) / ref_pow;
+    }
   }
-  return (float)(sqrt(cumul_r * cumul_r + cumul_i * cumul_i) /
-                 (sqrt(rx_pow * ref_pow) + 1.0e-9));
+  return rx_pow > 0.0 ? (float)sqrt(projection / rx_pow) : 0.0f;
 }
 
 static float nr_ssb_pbch_noise_cpe(const nr_ssb_grid_t *grid,
@@ -382,7 +384,53 @@ static int nr_ssb_interp_symbol(const nr_chest_t *h, uint8_t sym, uint16_t rel, 
   return 0;
 }
 
-int nr_ssb_ls_estimate(const nr_ssb_grid_t *grid, const nr_sync_state_t *sync, nr_chest_t *h)
+/* Estimate a common phase step from this SSB's de-spread references before
+ * smoothing across symbols. A single rotation per symbol leaves the phase
+ * slope over subcarriers (the delay observable) intact. Do not extrapolate
+ * this estimate across windows or impose a particular transmitter phase. */
+static void align_ssb_symbols(cf32_t *ls, const uint8_t *valid)
+{
+  double re[NR_SSB_RE_ROWS] = {0}, im[NR_SSB_RE_ROWS] = {0};
+  double cross_r = 0.0, cross_i = 0.0, weight = 0.0;
+  for (uint8_t s = 0; s < NR_SSB_RE_ROWS; ++s) {
+    double energy = 0.0;
+    for (uint16_t k = 0; k < NR_SSB_RE_COLS; ++k) {
+      const uint32_t idx = nr_ssb_re_idx(s, k);
+      if (!valid[idx]) continue;
+      const cf32_t v = ls[idx];
+      re[s] += v.r;
+      im[s] += v.i;
+      energy += (double)v.r * v.r + (double)v.i * v.i;
+    }
+    if (energy <= 0.0) return;
+    re[s] /= sqrt(energy);
+    im[s] /= sqrt(energy);
+    if (s > 0) {
+      const double r = re[s] * re[s - 1] + im[s] * im[s - 1];
+      const double i = im[s] * re[s - 1] - re[s] * im[s - 1];
+      cross_r += r;
+      cross_i += i;
+      weight += hypot(r, i);
+    }
+  }
+  /* Leave weak projections, inconsistent rotations and small residual
+   * offsets alone. Only correct substantial, repeatable cancellation. */
+  if (weight < 4.0 * (NR_SSB_RE_ROWS - 1) || hypot(cross_r, cross_i) < 0.8 * weight) return;
+  const double step = atan2(cross_i, cross_r);
+  if (fabs(step) < 0.5) return;
+  for (uint8_t s = 1; s < NR_SSB_RE_ROWS; ++s) {
+    const double c = cos(s * step), t = sin(s * step);
+    for (uint16_t k = 0; k < NR_SSB_RE_COLS; ++k) {
+      const uint32_t idx = nr_ssb_re_idx(s, k);
+      if (!valid[idx]) continue;
+      const cf32_t v = ls[idx];
+      ls[idx] = (cf32_t){(float)(c * v.r + t * v.i), (float)(c * v.i - t * v.r)};
+    }
+  }
+}
+
+static int estimate_references(const nr_ssb_grid_t *grid, const nr_sync_state_t *sync,
+                               const uint8_t *pbch_bits, nr_chest_t *h)
 {
   static __thread cf32_t tls_h_ls[NR_SSB_TOTAL_RE];
   static __thread uint8_t tls_valid[NR_SSB_TOTAL_RE];
@@ -422,10 +470,39 @@ int nr_ssb_ls_estimate(const nr_ssb_grid_t *grid, const nr_sync_state_t *sync, n
     nr_ssb_ls_from_ref(grid, dmrs_sym[m], dmrs_rel[m], dmrs_i[m], dmrs_q[m], tls_h_ls, tls_valid);
   }
 
+  if (pbch_bits) {
+    uint16_t rel[432];
+    uint8_t sym[432];
+    if (nr_pbch_data_re_positions(v, rel, sym, 432U) != 432U) return -1;
+    for (unsigned i = 0; i < 432U; ++i) {
+      /* ls_from_ref expects the conjugated QPSK reference. */
+      const float xr = pbch_bits[2*i] ? -0.70710678f : 0.70710678f;
+      const float xi = pbch_bits[2*i+1] ? 0.70710678f : -0.70710678f;
+      nr_ssb_ls_from_ref(grid, sym[i], rel[i], xr, xi, tls_h_ls, tls_valid);
+    }
+  }
+  align_ssb_symbols(tls_h_ls, tls_valid);
   h->h_ls = tls_h_ls;
   h->valid_re = tls_valid;
   h->n_re = NR_SSB_TOTAL_RE;
   return 0;
+}
+
+int nr_ssb_ls_estimate(const nr_ssb_grid_t *grid, const nr_sync_state_t *sync, nr_chest_t *h)
+{
+  return estimate_references(grid, sync, NULL, h);
+}
+
+int nr_ssb_timing_ls(const nr_ssb_grid_t *grid, const nr_sync_state_t *sync,
+                     uint64_t cp_tick, nr_chest_t *h)
+{
+  uint8_t bits[NR_PBCH_LLR_LEN];
+  /* A tracking lock can survive a change of SFN. In that case only
+   * PSS/SSS and DM-RS are known for the new observation. */
+  if (sync && sync->pbch_ref_valid && sync->pbch_ref_tick == cp_tick &&
+      nr_pbch_reencode(sync, bits) == NR_PBCH_LLR_LEN)
+    return estimate_references(grid, sync, bits, h);
+  return nr_ssb_ls_estimate(grid, sync, h);
 }
 
 int nr_ssb_interp_channel(const nr_chest_t *h, nr_chest_full_t *hf)
@@ -571,5 +648,141 @@ int nr_ssb_pbch_prepare_frontend(const nr_ssb_grid_t *grid,
   if (cpe_rad) {
     *cpe_rad = local_cpe;
   }
+  return 0;
+}
+
+typedef struct {
+  uint16_t rel[144];
+  uint8_t sym[144];
+  double re[144], im[144];
+} nr_pbch_pilots_t;
+
+static int nr_pbch_observe_pilots(const nr_ssb_grid_t *grid, uint16_t pci, uint8_t ssb_idx,
+                                  uint8_t n_hf, nr_pbch_pilots_t *p)
+{
+  float xr[144], xi[144];
+  if (!grid || !grid->valid ||
+      nr_pbch_dmrs_re_positions(pci & 3U, p->rel, p->sym, 144U) != 144U ||
+      nr_v0_pbch_dmrs_build(pci, ssb_idx, n_hf, xr, xi, 144U) != 144) {
+    return -1;
+  }
+  /* Unit-power pilots. The reference generator already conjugates X. */
+  for (uint32_t m = 0; m < 144U; ++m) {
+    const cf32_t y = grid->re[p->sym[m]][p->rel[m]];
+    p->re[m] = (double)y.r * xr[m] - (double)y.i * xi[m];
+    p->im[m] = (double)y.i * xr[m] + (double)y.r * xi[m];
+  }
+  return 0;
+}
+
+int nr_pbch_prepare_flat(const nr_ssb_grid_t *grid, uint16_t pci, uint8_t ssb_idx,
+                         uint8_t n_hf, float *metric, float *noise, float *cpe, float *llr)
+{
+  nr_pbch_pilots_t p;
+  uint16_t rel[432];
+  uint8_t sym[432];
+  if (!metric || !noise || !cpe || !llr ||
+      nr_pbch_observe_pilots(grid, pci, ssb_idx, n_hf, &p) != 0 ||
+      nr_pbch_data_re_positions(pci & 3U, rel, sym, 432U) != 432U) {
+    return -1;
+  }
+
+  /* Estimate H separately on each symbol so that residual rotation is
+   * absorbed by H. Only the pilots in this SSB contribute to its LLRs. */
+  double hr[4] = {0}, hi[4] = {0}, variance[4] = {0};
+  unsigned count[4] = {0};
+  for (uint32_t m = 0; m < 144U; ++m) {
+    const uint8_t s = p.sym[m];
+    hr[s] += p.re[m];
+    hi[s] += p.im[m];
+    ++count[s];
+  }
+  for (uint8_t s = 1; s <= 3; ++s) {
+    if (count[s] != (s == 2 ? 24U : 60U)) {
+      return -1;
+    }
+    hr[s] /= count[s];
+    hi[s] /= count[s];
+  }
+  for (uint32_t m = 0; m < 144U; ++m) {
+    const uint8_t s = p.sym[m];
+    const double dr = p.re[m] - hr[s], di = p.im[m] - hi[s];
+    variance[s] += dr * dr + di * di;
+  }
+  double err = 0.0, signal = 0.0;
+  for (uint8_t s = 1; s <= 3; ++s) {
+    variance[s] /= count[s] - 1U;
+    err += count[s] * variance[s];
+    signal += count[s] * (hr[s] * hr[s] + hi[s] * hi[s]);
+  }
+  if (!isfinite(signal) || !isfinite(err)) {
+    return -1;
+  }
+  if (signal <= 1e-12 * err) {
+    /* A mean at roundoff level can still have useful individual pilots. */
+    return err > 0.0
+               ? nr_ssb_pbch_prepare_frontend(grid, pci, ssb_idx, n_hf, metric, noise, cpe, llr)
+               : -1;
+  }
+  /* Unit-energy QPSK, complex residual variance E[|w|^2]. */
+  for (uint32_t m = 0; m < 432U; ++m) {
+    const uint8_t s = sym[m];
+    const cf32_t y = grid->re[s][rel[m]];
+    const double scale = 2.0 * sqrt(2.0) / fmax(1e-10, variance[s]);
+    llr[2U * m] = (float)(scale * (hr[s] * y.r + hi[s] * y.i));
+    llr[2U * m + 1U] = (float)(scale * (hr[s] * y.i - hi[s] * y.r));
+    if (!isfinite(llr[2U * m]) || !isfinite(llr[2U * m + 1U])) {
+      return -1;
+    }
+  }
+  *metric = nr_ssb_pbch_dmrs_corr_metric(grid, pci, ssb_idx, n_hf);
+  *cpe = 0.0f;
+  *noise = (float)(err / (signal + 144.0e-6)); /* Same normalized units as the tracker. */
+  return 0;
+}
+
+/* Frequency-selective channels can have a small average H despite strong
+ * local correlation. Skip a second Polar pass on noise-like candidates.
+ * Adjacent pilots must belong to the same segment on the same symbol. */
+static int nr_pbch_coherent_neighbors(const nr_ssb_grid_t *grid, const nr_sync_state_t *trial)
+{
+  nr_pbch_pilots_t p;
+  if (nr_pbch_observe_pilots(grid, trial->pci, trial->ssb_index, trial->pbch_dmrs_n_hf, &p) != 0) {
+    return 0;
+  }
+  double re = 0.0, im = 0.0, power = 0.0;
+  for (uint32_t m = 1; m < 144U; ++m) {
+    if (p.sym[m] != p.sym[m - 1] || p.rel[m] != p.rel[m - 1] + 4U) {
+      continue;
+    }
+    const double ar = p.re[m - 1], ai = p.im[m - 1], br = p.re[m], bi = p.im[m];
+    re += ar * br + ai * bi;
+    im += ar * bi - ai * br;
+    power += 0.5 * (ar * ar + ai * ai + br * br + bi * bi);
+  }
+  /* 140 pairs, with normalized noise correlation of order 1/sqrt(140).
+   * This threshold limits retries only. It never accepts a codeword. */
+  return hypot(re, im) > 0.20 * power;
+}
+
+int nr_pbch_decode_candidate(const nr_ssb_grid_t *grid, nr_sync_state_t *trial,
+                             float *llr, float *noise, float *cpe)
+{
+  if (!trial || !llr || !noise || !cpe) {
+    return -1;
+  }
+  if (nr_pbch_bch_decode(llr, NR_PBCH_LLR_LEN, trial) == 0) {
+    return 0;
+  }
+  float alt_llr[NR_PBCH_LLR_LEN], alt_noise, alt_cpe;
+  if (!nr_pbch_coherent_neighbors(grid, trial) ||
+      nr_ssb_pbch_prepare_frontend(grid, trial->pci, trial->ssb_index, trial->pbch_dmrs_n_hf,
+                                   NULL, &alt_noise, &alt_cpe, alt_llr) != 0 ||
+      nr_pbch_bch_decode(alt_llr, NR_PBCH_LLR_LEN, trial) != 0) {
+    return -1;
+  }
+  memcpy(llr, alt_llr, sizeof(alt_llr));
+  *noise = alt_noise;
+  *cpe = alt_cpe;
   return 0;
 }

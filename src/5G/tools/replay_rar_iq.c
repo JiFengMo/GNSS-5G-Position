@@ -166,7 +166,11 @@ static void scan_monitor(const rar_plan_t *plan, const monitor_t *m, const nr_iq
     }
     printf("%s_tb: frame=%u slot=%u ", label, grant.pdsch_frame, grant.pdsch_slot);
     if (plan->msg4) {
-      printf("end_sample=%" PRIu64 " ", pdsch_end_sample);
+      printf("end_sample=%" PRIu64 " pdcch_sfn=%u pdcch_slot=%u first_cce=%u n_cce_total=%u "
+             "harq_process_number=%u pucch_resource_indicator=%u harq_feedback_timing_indicator=%u ",
+             pdsch_end_sample, m->frame, m->slot, (unsigned)dci.first_cce, (unsigned)candidate.n_cce_total,
+             (unsigned)dci.harq_process_number, (unsigned)dci.pucch_resource_indicator,
+             (unsigned)dci.harq_feedback_timing_indicator);
     }
     fputs("hex=", stdout);
     for (uint16_t byte = 0U; byte < tb.num_bytes; ++byte) {

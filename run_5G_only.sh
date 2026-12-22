@@ -8,12 +8,13 @@ case "${1:-}" in
     --ui-only) mode=ui ;;
     --capture-iq) mode=capture ;;
     -h|--help)
-        echo '用法：sh run_5G_only.sh [--ui-only | --capture-iq [--config 文件] [--check]]'
+        echo '用法：sh run_5G_only.sh [--ui-only | --capture-iq [--config 文件] [--check | --check-runtime]]'
         echo '默认：增量编译、检查配置、启动接收机和浏览器服务。'
         echo '--ui-only：只启动浏览器服务，不编译、不打开接收设备。'
         echo '--capture-iq：仅采集 B210 原始 IQ，不解调、不启动 UI、不要求编译接收机。'
         echo '  默认独立配置：config/5G/iq_capture.f；--config 可指定另一份采集配置。'
         echo '  --check 只检查采集配置和磁盘空间，不打开设备。'
+        echo '  --check-runtime 同时验证 UHD 运行库，不搜索或打开设备。--platform 默认 auto。'
         echo '  输出：log/iq-capture/<实验目录>/capture.c16、元数据与逐块时间戳。'
         echo '普通模式参数在 config/config.f 及其选择的子配置中修改。'
         exit 0 ;;

@@ -2,8 +2,11 @@
 #include "nr_pos_api.h"
 #include "nr_monitor.h"
 #include "nr_pbch_profile.h"
+#include "nr_pbch_frontend.h"
+#include "nr_ssb_fft.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +17,64 @@
 #define NR_V0_PSS_LEN 127U
 #define NR_V0_SSS_METRIC_FLOOR 30000
 #define NR_V0_SSS_PHASE_HYPOTHESES 16U
+
+enum {
+  pss_step = 4,
+  pss_sequences = 3,
+  pss_ref_capacity = NR_SSB_MAX_NFFT + NR_SSB_MAX_NFFT / 8U,
+  pss_max_fft = 4U * NR_SSB_MAX_NFFT
+};
+
+typedef struct {
+  float i[pss_ref_capacity];
+  float q[pss_ref_capacity];
+} pss_reference_t;
+
+typedef struct {
+  uint32_t ref_len;
+  uint32_t ref_cp;
+  float fs_hz;
+  double offset_hz;
+  unsigned ref_mask;
+  unsigned spectrum_mask;
+  uint32_t fft_len;
+  pss_reference_t ref[pss_sequences];
+  nr_ssb_fft_sample_t *fft;
+  double *powers;
+} pss_workspace_t;
+
+static pthread_once_t pss_workspace_once = PTHREAD_ONCE_INIT;
+static pthread_key_t pss_workspace_key;
+static int pss_workspace_key_status;
+
+static void free_pss_workspace(void *data)
+{
+  pss_workspace_t *ws = data;
+  free(ws->fft);
+  free(ws->powers);
+  free(ws);
+}
+
+static void create_pss_workspace_key(void)
+{
+  pss_workspace_key_status = pthread_key_create(&pss_workspace_key, free_pss_workspace);
+}
+
+static pss_workspace_t *get_pss_workspace(void)
+{
+  if (pthread_once(&pss_workspace_once, create_pss_workspace_key) != 0 || pss_workspace_key_status != 0) {
+    return NULL;
+  }
+  pss_workspace_t *ws = pthread_getspecific(pss_workspace_key);
+  if (!ws) {
+    ws = calloc(1, sizeof(*ws));
+    if (ws && pthread_setspecific(pss_workspace_key, ws) != 0) {
+      free(ws);
+      return NULL;
+    }
+  }
+  return ws;
+}
 
 static const c16_t g_oai_phase_nr[NR_V0_SSS_PHASE_HYPOTHESES] = {
     {16384, -28377}, {20173, -25821}, {23571, -22762}, {26509, -19260},
@@ -64,6 +125,124 @@ static double nr_v0_corr_power_td(const c16_t *x,
   }
 
   return cr * cr + ci * ci;
+}
+
+static void prepare_pss_references(pss_workspace_t *ws, uint32_t ref_len, uint32_t ref_cp,
+                                   float fs_hz, double offset_hz, int first_nid2, int end_nid2)
+{
+  if (ws->ref_len != ref_len || ws->ref_cp != ref_cp || ws->fs_hz != fs_hz || ws->offset_hz != offset_hz) {
+    ws->ref_len = ref_len;
+    ws->ref_cp = ref_cp;
+    ws->fs_hz = fs_hz;
+    ws->offset_hz = offset_hz;
+    ws->ref_mask = ws->spectrum_mask = 0U;
+  }
+  for (int nid2 = first_nid2; nid2 < end_nid2; ++nid2) {
+    const unsigned bit = 1U << nid2;
+    if (!(ws->ref_mask & bit)) {
+      pss_reference_t *ref = &ws->ref[nid2];
+      nr_v0_pss_build_td_f_fs(nid2, fs_hz, ref->i, ref->q, ref_len + ref_cp);
+      nr_v0_apply_freq_offset_ref(ref->i, ref->q, ref_len + ref_cp, offset_hz, fs_hz);
+      ws->ref_mask |= bit;
+    }
+  }
+}
+
+static int prepare_pss_fft(pss_workspace_t *ws, int first_nid2, int end_nid2)
+{
+  uint32_t length = 1U;
+  while (length < 4U * ws->ref_len) {
+    length <<= 1U;
+  }
+  if (length != ws->fft_len) {
+    nr_ssb_fft_sample_t *fft = malloc((pss_sequences + 2U) * length * sizeof(*fft));
+    double *powers = malloc(pss_sequences * (length / pss_step) * sizeof(*powers));
+    if (!fft || !powers) {
+      free(fft);
+      free(powers);
+      return -1;
+    }
+    free(ws->fft);
+    free(ws->powers);
+    ws->fft = fft;
+    ws->powers = powers;
+    ws->fft_len = length;
+    ws->spectrum_mask = 0U;
+  }
+
+  for (int nid2 = first_nid2; nid2 < end_nid2; ++nid2) {
+    const unsigned bit = 1U << nid2;
+    if (!(ws->spectrum_mask & bit)) {
+      nr_ssb_fft_sample_t *spectrum = ws->fft + (uint32_t)nid2 * length;
+      const pss_reference_t *ref = &ws->ref[nid2];
+      for (uint32_t n = 0; n < ws->ref_len; ++n) {
+        spectrum[n] = (nr_ssb_fft_sample_t){ref->i[ws->ref_cp + n], ref->q[ws->ref_cp + n]};
+      }
+      memset(spectrum + ws->ref_len, 0, (length - ws->ref_len) * sizeof(*spectrum));
+      nr_ssb_fft_forward(spectrum, length);
+      ws->spectrum_mask |= bit;
+    }
+  }
+  return 0;
+}
+
+static void pss_fft_power(pss_workspace_t *ws, const nr_iq_block_t *blk, uint8_t ants,
+                          uint32_t start, uint32_t count, int first_nid2, int end_nid2)
+{
+  const uint32_t length = ws->fft_len;
+  const uint32_t stride = length / pss_step;
+  const uint32_t input_len = pss_step * (count - 1U) + ws->ref_len;
+  const double inv_length = 1.0 / length;
+  nr_ssb_fft_sample_t *signal = ws->fft + pss_sequences * length;
+  nr_ssb_fft_sample_t *product = signal + length;
+  uint8_t active[pss_max_fft / pss_step];
+  memset(ws->powers, 0, pss_sequences * stride * sizeof(*ws->powers));
+
+  for (uint8_t ant = 0; ant < ants; ++ant) {
+    if (!blk->rx[ant]) {
+      continue;
+    }
+    const c16_t *iq = blk->rx[ant] + start;
+    uint32_t last_nonzero = 0;
+    for (uint32_t n = 0; n < input_len; ++n) {
+      const c16_t sample = iq[n];
+      signal[n] = (nr_ssb_fft_sample_t){sample.r, sample.i};
+      if (sample.r || sample.i) {
+        last_nonzero = n + 1U;
+      }
+      if (n + 1U >= ws->ref_len) {
+        const uint32_t lag = n + 1U - ws->ref_len;
+        if (lag % pss_step == 0U) {
+          active[lag / pss_step] = last_nonzero > lag;
+        }
+      }
+    }
+    if (!last_nonzero) {
+      continue;
+    }
+    memset(signal + input_len, 0, (length - input_len) * sizeof(*signal));
+    nr_ssb_fft_forward(signal, length);
+
+    for (int nid2 = first_nid2; nid2 < end_nid2; ++nid2) {
+      const nr_ssb_fft_sample_t *ref = ws->fft + (uint32_t)nid2 * length;
+      for (uint32_t k = 0; k < length; ++k) {
+        /* Conjugate the cross spectrum so a forward FFT gives the inverse
+         * correlation up to conjugation and scale. */
+        product[k].r = signal[k].r * ref[k].r + signal[k].i * ref[k].i;
+        product[k].i = signal[k].r * ref[k].i - signal[k].i * ref[k].r;
+      }
+      nr_ssb_fft_forward(product, length);
+      double *powers = ws->powers + (uint32_t)nid2 * stride;
+      for (uint32_t lag = 0; lag < count; ++lag) {
+        if (active[lag]) {
+          const nr_ssb_fft_sample_t value = product[pss_step * lag];
+          const double real = value.r * inv_length;
+          const double imag = value.i * inv_length;
+          powers[lag] += real * real + imag * imag;
+        }
+      }
+    }
+  }
 }
 
 static float nr_v0_estimate_cfo_hz_cp(const c16_t *x,
@@ -303,6 +482,10 @@ static void nr_pss_insert_hit(nr_pss_hit_t *hits,
     }
   }
 
+  /* A full list may only evict its weakest hit for a better one. */
+  if (n == max_hits && cand->metric <= hits[n - 1].metric) {
+    return;
+  }
   pos = (n < max_hits) ? n : (max_hits - 1);
   while (pos > 0 && hits[pos - 1].metric < cand->metric) {
     if (pos < max_hits) {
@@ -320,7 +503,6 @@ static void nr_pss_insert_hit(nr_pss_hit_t *hits,
 
 int nr_ssb_pss_search(const nr_iq_block_t *blk, nr_pss_hit_t *hits, int max_hits)
 {
-  enum { NR_V0_PSS_STEP = 4 };
   if (!blk || !hits || max_hits <= 0) {
     return -1;
   }
@@ -335,6 +517,8 @@ int nr_ssb_pss_search(const nr_iq_block_t *blk, nr_pss_hit_t *hits, int max_hits
   const int target_nid2 = (blk->rx_freq_hz > 0.0 && blk->target_pci >= 0 && blk->target_pci < 1008)
       ? (blk->target_pci % 3)
       : -1;
+  const int first_nid2 = target_nid2 < 0 ? 0 : target_nid2;
+  const int end_nid2 = target_nid2 < 0 ? pss_sequences : target_nid2 + 1;
   memset(hits, 0, sizeof(nr_pss_hit_t) * (size_t)max_hits);
   if (!blk->rx[0] || blk->nsamps < ref_len + 1U) {
     return -1;
@@ -352,103 +536,80 @@ int nr_ssb_pss_search(const nr_iq_block_t *blk, nr_pss_hit_t *hits, int max_hits
     return -1;
   }
 
-  float *pss_full_i[3] = {0};
-  float *pss_full_q[3] = {0};
-  float *pss_i[3] = {0};
-  float *pss_q[3] = {0};
-  for (int nid2 = 0; nid2 < 3; nid2++) {
-    pss_full_i[nid2] = (float *)malloc(sizeof(float) * (size_t)(ref_len + ref_cp_len));
-    pss_full_q[nid2] = (float *)malloc(sizeof(float) * (size_t)(ref_len + ref_cp_len));
-    if (!pss_full_i[nid2] || !pss_full_q[nid2]) {
-      for (int j = 0; j <= nid2; j++) {
-        free(pss_full_i[j]);
-        free(pss_full_q[j]);
-      }
-      return -1;
-    }
-    nr_v0_pss_build_td_f_fs(nid2, fs_hz, pss_full_i[nid2], pss_full_q[nid2], ref_len + ref_cp_len);
-    nr_v0_apply_freq_offset_ref(pss_full_i[nid2], pss_full_q[nid2],
-                                ref_len + ref_cp_len,
-                                blk->ssb_freq_offset_hz,
-                                fs_hz);
-    pss_i[nid2] = pss_full_i[nid2] + ref_cp_len;
-    pss_q[nid2] = pss_full_q[nid2] + ref_cp_len;
+  pss_workspace_t *ws = get_pss_workspace();
+  if (!ws || ref_len + ref_cp_len > pss_ref_capacity) {
+    return -1;
+  }
+  prepare_pss_references(ws, ref_len, ref_cp_len, fs_hz, blk->ssb_freq_offset_hz, first_nid2, end_nid2);
+  /* Preserve the original stride and strict end-of-block test. Use direct
+   * correlation for short scans or if the optional FFT workspace fails. */
+  const uint32_t positions = (blk->nsamps - ref_len - 1U) / pss_step + 1U;
+  const int use_fft = positions >= ref_len / 2U && prepare_pss_fft(ws, first_nid2, end_nid2) == 0;
+  const uint32_t chunk_positions = use_fft ? (ws->fft_len - ref_len) / pss_step + 1U : positions;
+  const uint32_t stride = ws->fft_len / pss_step;
+  uint8_t ants = blk->rx_ant ? blk->rx_ant : 1U;
+  if (ants > NR_TOA_MAX_RX_ANT) {
+    ants = NR_TOA_MAX_RX_ANT;
   }
 
   const int monitor_capture = nr_monitor_capturing();
-  double avg_corr[3] = {0.0, 0.0, 0.0};
-  uint64_t avg_cnt = 0U;
+  double avg_corr[pss_sequences] = {0.0};
   int found = 0;
   double peak_value = -1.0;
-  int peak_nid2 = 0;
-  for (uint32_t n = 0U; n + ref_len < blk->nsamps; n += NR_V0_PSS_STEP) {
-    for (int nid2 = 0; nid2 < 3; nid2++) {
-      if (target_nid2 >= 0 && nid2 != target_nid2) {
-        continue;
-      }
-      double corr = 0.0;
-      uint8_t n_ant = blk->rx_ant ? blk->rx_ant : 1U;
-      if (n_ant > NR_TOA_MAX_RX_ANT) {
-        n_ant = NR_TOA_MAX_RX_ANT;
-      }
-      for (uint8_t ant = 0U; ant < n_ant; ant++) {
-        if (!blk->rx[ant]) {
-          continue;
+  int peak_nid2 = first_nid2;
+  for (uint32_t first = 0; first < positions;) {
+    uint32_t count = positions - first;
+    if (count > chunk_positions) {
+      count = chunk_positions;
+    }
+    if (use_fft) {
+      /* Lag zero starts at the first useful sample. Keep only lags whose
+       * full reference window is in this block, with overlap into the next. */
+      pss_fft_power(ws, blk, ants, pss_step * first, count, first_nid2, end_nid2);
+    }
+    for (uint32_t lag = 0; lag < count; ++lag) {
+      const uint32_t n = pss_step * (first + lag);
+      for (int nid2 = first_nid2; nid2 < end_nid2; ++nid2) {
+        double corr = 0.0;
+        if (use_fft) {
+          corr = ws->powers[(uint32_t)nid2 * stride + lag];
+        } else {
+          const pss_reference_t *ref = &ws->ref[nid2];
+          for (uint8_t ant = 0; ant < ants; ++ant) {
+            corr += nr_v0_corr_power_td(blk->rx[ant], n, ref->i + ref_cp_len, ref->q + ref_cp_len, ref_len);
+          }
         }
-        corr += nr_v0_corr_power_td(blk->rx[ant], n, pss_i[nid2], pss_q[nid2], ref_len);
+        if (monitor_capture) nr_monitor_pss(n, nid2, corr, blk->nsamps, pss_step);
+        avg_corr[nid2] += corr;
+        if (corr > peak_value) {
+          peak_value = corr;
+          peak_nid2 = nid2;
+        }
+        const nr_pss_hit_t cand = {
+            .peak_samp = (int32_t)((n >= cp_len) ? (n - cp_len) : 0U),
+            .metric = (float)corr,
+            .nid2 = (uint8_t)nid2};
+        nr_pss_insert_hit(hits, max_hits, merge_dist, &cand, &found);
       }
-      if (monitor_capture) nr_monitor_pss(n, nid2, corr, blk->nsamps, NR_V0_PSS_STEP);
-      avg_corr[nid2] += corr;
-      if (corr > peak_value) {
-        peak_value = corr;
-        peak_nid2 = nid2;
-      }
-      nr_pss_hit_t cand = {
-          .peak_samp = (int32_t)((n >= cp_len) ? (n - cp_len) : 0U),
-          .coarse_cfo_hz = 0.0f,
-          .metric = (float)corr,
-          .nid2 = (uint8_t)nid2};
-      nr_pss_insert_hit(hits, max_hits, merge_dist, &cand, &found);
     }
-    avg_cnt++;
+    first += count;
   }
-  if (found <= 0) {
-    for (int nid2 = 0; nid2 < 3; nid2++) {
-      free(pss_full_i[nid2]);
-      free(pss_full_q[nid2]);
-    }
-    return -1;
+  for (int nid2 = first_nid2; nid2 < end_nid2; ++nid2) {
+    avg_corr[nid2] /= positions;
   }
-  if (avg_cnt == 0U) {
-    for (int nid2 = 0; nid2 < 3; nid2++) {
-      free(pss_full_i[nid2]);
-      free(pss_full_q[nid2]);
-    }
-    return -1;
-  }
-  for (int nid2 = 0; nid2 < 3; nid2++) {
-    avg_corr[nid2] /= (double)avg_cnt;
-  }
-  if (peak_value < 5.0 * avg_corr[peak_nid2]) {
-    for (int nid2 = 0; nid2 < 3; nid2++) {
-      free(pss_full_i[nid2]);
-      free(pss_full_q[nid2]);
-    }
+  if (found <= 0 || peak_value < 5.0 * avg_corr[peak_nid2]) {
     return -1;
   }
 
   for (int h = 0; h < found && h < max_hits; h++) {
     const uint8_t nid2 = hits[h].nid2;
     uint32_t pss_h = (uint32_t)hits[h].peak_samp + cp_len;
-    float cfo_h = nr_v0_estimate_cfo_hz_oai(x, pss_h, pss_i[nid2], pss_q[nid2], ref_len, fs_hz);
+    const pss_reference_t *ref = &ws->ref[nid2];
+    float cfo_h = nr_v0_estimate_cfo_hz_oai(x, pss_h, ref->i + ref_cp_len, ref->q + ref_cp_len, ref_len, fs_hz);
     if (cfo_h > 15000.0f) cfo_h = 15000.0f;
     if (cfo_h < -15000.0f) cfo_h = -15000.0f;
     hits[h].metric = (avg_corr[nid2] > 0.0) ? (float)((double)hits[h].metric / avg_corr[nid2]) : 0.0f;
     hits[h].coarse_cfo_hz = cfo_h;
-  }
-  for (int nid2 = 0; nid2 < 3; nid2++) {
-    free(pss_full_i[nid2]);
-    free(pss_full_q[nid2]);
   }
   return 0;
 }
@@ -495,6 +656,53 @@ static void nr_sss_insert_hyp(nr_sss_hyp_t *hyps, uint32_t max_hyps, nr_sss_hyp_
   hyps[pos] = cand;
 }
 
+/* PSS scans use a four-sample stride. Refine the peak on the sample grid
+ * before SSS/PBCH: a CRC can pass one or two samples off the true peak. */
+static int32_t refine_pss_peak(const nr_iq_block_t *blk, const nr_pss_hit_t *hit, float fs_hz)
+{
+  const uint32_t nfft = nr_v0_ssb_nfft(fs_hz);
+  const uint32_t ref_cp = nr_v0_ssb_symbol_cp_len_fs(fs_hz, 0U);
+  const int32_t sym = nr_v0_get_ssb_abs_start_symbol();
+  const uint32_t cp = sym < 0 ? ref_cp : nr_ofdm_symbol_cp_len_fs(fs_hz, nr_v0_get_ssb_scs_khz(), (uint32_t)sym);
+  pss_workspace_t *ws = get_pss_workspace();
+  if (!ws || !nfft || nfft + ref_cp > pss_ref_capacity) {
+    return hit->peak_samp;
+  }
+  prepare_pss_references(ws, nfft, ref_cp, fs_hz, blk->ssb_freq_offset_hz, hit->nid2, hit->nid2 + 1);
+  const pss_reference_t *ref = &ws->ref[hit->nid2];
+  int32_t best = hit->peak_samp;
+  double peak = 0.0;
+  const unsigned ants = blk->rx_ant ? blk->rx_ant : 1U;
+  for (int d = -pss_step / 2; d <= pss_step / 2; ++d) {
+    const int64_t pos = (int64_t)hit->peak_samp + d;
+    if (pos < 0 || pos > INT32_MAX || pos + cp + nfft > blk->nsamps) continue;
+    double power = 0.0;
+    for (unsigned a = 0; a < ants && a < NR_TOA_MAX_RX_ANT; ++a) {
+      power += nr_v0_corr_power_td(blk->rx[a], (uint32_t)pos + cp, ref->i + ref_cp, ref->q + ref_cp, nfft);
+    }
+    if (power > peak) {
+      peak = power;
+      best = (int32_t)pos;
+    }
+  }
+  return best;
+}
+
+/* Extra SSS check in a locally flat channel. A common complex
+ * gain cancels in this projection. Do not quantize the received SSS or
+ * divide by 127 independent, possibly noisy PSS estimates. */
+static float sss_coherence(const nr_ssb_grid_t *grid, const float *ref)
+{
+  double re = 0.0, im = 0.0, power = 0.0;
+  for (unsigned m = 0; m < NR_V0_PSS_LEN; ++m) {
+    const cf32_t y = grid->re[2][56U + m];
+    re += (double)y.r * ref[m];
+    im += (double)y.i * ref[m];
+    power += (double)y.r * y.r + (double)y.i * y.i;
+  }
+  return power > 0.0 ? (float)((re * re + im * im) / (power * NR_V0_PSS_LEN)) : 0.0f;
+}
+
 int nr_ssb_refine_sync(const nr_iq_block_t *blk, const nr_pss_hit_t *hit,
                        nr_sync_state_t *sync)
 {
@@ -509,7 +717,7 @@ int nr_ssb_refine_sync(const nr_iq_block_t *blk, const nr_pss_hit_t *hit,
   memset(sync, 0, sizeof(*sync));
   memset(sss_hyps, 0, sizeof(sss_hyps));
 
-  if (hit->metric < 5.0f) {
+  if (hit->metric < 5.0f || hit->nid2 >= pss_sequences || hit->peak_samp < 0) {
     sync->locked = 0;
     return -1;
   }
@@ -523,6 +731,8 @@ int nr_ssb_refine_sync(const nr_iq_block_t *blk, const nr_pss_hit_t *hit,
 
   enum { NID1_MAX = 336 };
   int best_nid1 = 0;
+  int coherent_nid1 = -1;
+  float coherence = 0.0f, runner_up = 0.0f;
   int32_t best_abs_metric = INT32_MIN;
   float best_metric = -1.0f;
   float second_metric = -1.0f;
@@ -540,7 +750,7 @@ int nr_ssb_refine_sync(const nr_iq_block_t *blk, const nr_pss_hit_t *hit,
   delta_list[delta_count++] = delta_step;
   delta_list[delta_count++] = -2 * delta_step;
   delta_list[delta_count++] = 2 * delta_step;
-  sync->coarse_offset_samp = hit->peak_samp;
+  sync->coarse_offset_samp = refine_pss_peak(blk, hit, fs_hz);
   sync->cum_tracking_shift_samp = 0;
   for (uint32_t di = 0U; di < delta_count; di++) {
     const int delta = delta_list[di];
@@ -562,6 +772,16 @@ int nr_ssb_refine_sync(const nr_iq_block_t *blk, const nr_pss_hit_t *hit,
         double px = 0.0;
         double pp = 0.0;
         nr_v0_sss_build_fd(nid1, nid2, sss_ref, NR_V0_PSS_LEN);
+        if (delta == 0) {
+          const float value = sss_coherence(&fd_grid, sss_ref);
+          if (value > coherence) {
+            runner_up = coherence;
+            coherence = value;
+            coherent_nid1 = nid1;
+          } else if (value > runner_up) {
+            runner_up = value;
+          }
+        }
         for (uint32_t m = 0U; m < NR_V0_PSS_LEN; m++) {
           const double xr = (double)sss_i16[m];
           const double xq = (double)sss_q16[m];
@@ -602,8 +822,19 @@ int nr_ssb_refine_sync(const nr_iq_block_t *blk, const nr_pss_hit_t *hit,
     return -1;
   }
 
-  if (best_abs_metric < NR_V0_SSS_METRIC_FLOOR) {
-    sync->locked = 0;
+  /* The limited phase search can miss an inverted SSS. At the refined PSS
+   * timing require 8x the mean noise projection for a configured PCI. For
+   * blind search require 16x plus a clear lead over the other sequences.
+   * As before, only a valid PBCH/MIB may establish lock. */
+  const int strong_blind = target_nid1 < 0 && coherence >= 16.0f / NR_V0_PSS_LEN &&
+                           coherence >= 2.0f * runner_up;
+  const int known_retry = target_nid1 >= 0 && best_abs_metric < NR_V0_SSS_METRIC_FLOOR &&
+                          coherence >= 8.0f / NR_V0_PSS_LEN;
+  if (strong_blind || known_retry) {
+    best_nid1 = coherent_nid1;
+    best_sss_delta = 0;
+    best_metric = sqrtf(coherence);
+  } else if (best_abs_metric < NR_V0_SSS_METRIC_FLOOR) {
     return -1;
   }
 
@@ -613,7 +844,6 @@ int nr_ssb_refine_sync(const nr_iq_block_t *blk, const nr_pss_hit_t *hit,
   /* Keep the coarse timing anchored at the PSS hit.  The SSS-selected delta
    * is carried as a candidate bias into PBCH ranking/confirmation and only
    * folded back once PBCH has validated the hypothesis. */
-  sync->coarse_offset_samp = hit->peak_samp;
   sync->frac_offset_samp = 0.0f;
   sync->cfo_hz = hit->coarse_cfo_hz;
   sync->nid2 = nid2;
@@ -656,6 +886,14 @@ int nr_ssb_refine_sync(const nr_iq_block_t *blk, const nr_pss_hit_t *hit,
   return 0;
 }
 
+static void mark_pbch_window(const nr_iq_block_t *blk, nr_sync_state_t *sync)
+{
+  nr_ssb_window_t win;
+  if (nr_ssb_extract_window(blk, sync, &win) || blk->ts_first > UINT64_MAX - win.start_samp) return;
+  sync->pbch_ref_tick = blk->ts_first + win.start_samp;
+  sync->pbch_ref_valid = 1U;
+}
+
 int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
 {
   static const int32_t timing_deltas[] = {0, -1, 1, -2, 2, -3, 3};
@@ -680,10 +918,11 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
   int32_t best_timing_delta = 0;
   int16_t best_sss_delta_bias = 0;
   float best_cfo_delta_hz = 0.0f;
-  uint16_t best_pci = sync->pci;
   if (!blk || !sync) {
     return -1;
   }
+  uint16_t best_pci = sync->pci;
+  sync->pbch_ref_valid = 0U;
   pbch_lmax = nr_pbch_lmax_from_block(blk);
   sync->pbch_lmax = pbch_lmax;
   ssb_candidate_count = (pbch_lmax == 4U) ? 4U : k_pbch_ssb_candidates;
@@ -747,14 +986,14 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
         nr_ssb_demod(blk, &win0, sync->cfo_hz, &grid0) == 0 &&
         grid0.valid) {
       for (uint8_t n_hf = 0U; n_hf < n_hf_count; n_hf++) {
-        if (nr_ssb_pbch_prepare_frontend(&grid0, sync->pci, sync->ssb_index, n_hf,
-                                         &dmrs0, &noise0, &cpe0, llr0) != 0) {
+        if (nr_pbch_prepare_flat(&grid0, sync->pci, sync->ssb_index, n_hf,
+                                 &dmrs0, &noise0, &cpe0, llr0) != 0) {
           continue;
         }
         nr_sync_state_t trial0 = *sync;
         trial0.pbch_dmrs_n_hf = n_hf;
         trial0.pbch_lmax = pbch_lmax;
-        if (nr_pbch_bch_decode(llr0, 864U, &trial0) == 0) {
+        if (nr_pbch_decode_candidate(&grid0, &trial0, llr0, &noise0, &cpe0) == 0) {
           *sync = trial0;
           sync->pbch_ok = 1;
           sync->pbch_fail_stage = NR_PBCH_FAIL_NONE;
@@ -763,6 +1002,7 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
           sync->pbch_noise_var = noise0;
           sync->pbch_cpe_rad = cpe0;
           memcpy(sync->pbch_llr, llr0, sizeof(llr0));
+          mark_pbch_window(blk, sync);
           printf("pbch_bch: ok pci=%u ssb=%u nhf=%u dmrs=%.3f dt=0 dcfo=0.0 pss=%.3f snr=%.2f sfn=%u mib=0x%06x\n",
                  (unsigned)sync->pci, (unsigned)sync->ssb_index, (unsigned)n_hf,
                  dmrs0, sync->pss_metric, sync->snr_db,
@@ -916,8 +1156,8 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
         continue;
       }
     }
-    if (nr_ssb_pbch_prepare_frontend(&decode_grid, hyp.pci, hyp.ssb_idx, hyp.n_hf,
-                                     &dmrs_metric, &noise_var, &cpe_rad, llr_base) != 0) {
+    if (nr_pbch_prepare_flat(&decode_grid, hyp.pci, hyp.ssb_idx, hyp.n_hf,
+                             &dmrs_metric, &noise_var, &cpe_rad, llr_base) != 0) {
       continue;
     }
     if (h < 4U) {
@@ -956,13 +1196,14 @@ int nr_ssb_pbch_decode(const nr_iq_block_t *blk, nr_sync_state_t *sync)
     {
       nr_sync_state_t trial = *sync;
       nr_pbch_sync_apply_hyp(&trial, &hyp, second_metric);
-      if (nr_pbch_bch_decode(llr_base, 864U, &trial) == 0) {
+      if (nr_pbch_decode_candidate(&decode_grid, &trial, llr_base, &noise_var, &cpe_rad) == 0) {
         *sync = trial;
         sync->pbch_ok = 1;
         sync->pbch_fail_stage = NR_PBCH_FAIL_NONE;
         sync->coarse_offset_samp += hyp.sss_delta_bias;
         sync->coarse_offset_samp += hyp.timing_delta;
         sync->cfo_hz += hyp.cfo_delta_hz;
+        mark_pbch_window(blk, sync);
         sync->pbch_llr_valid = 1U;
         sync->pbch_noise_var = noise_var;
         sync->pbch_cpe_rad = cpe_rad;

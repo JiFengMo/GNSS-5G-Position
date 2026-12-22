@@ -74,22 +74,24 @@ def mseq(seed, tap):
     return seq
 
 
-def ssb_symbols(n78):
+def ssb_symbols(n78, *, pci=PCI, bch=None):
     pss = mseq([0, 1, 1, 0, 1, 1, 1], 4)
     sss_a = mseq([1, 0, 0, 0, 0, 0, 0], 4)
     sss_b = mseq([1, 0, 0, 0, 0, 0, 0], 1)
-    data = qpsk(scramble(BCH_N78 if n78 else BCH, PCI))  # SSB index 0
+    data = qpsk(scramble(bch if bch is not None else (BCH_N78 if n78 else BCH), pci))  # SSB index 0
     issb = 0 if n78 else 4  # With Lmax=4, HRF=1 adds 4 to the DM-RS index.
-    pilots = qpsk(gold((2048 * (PCI // 4 + 1) + 64) * (issb + 1) + PCI % 4, 288))
-    yield {k - 64: 1 - 2 * bit for k, bit in enumerate(pss)}
+    pilots = qpsk(gold((2048 * (pci // 4 + 1) + 64) * (issb + 1) + pci % 4, 288))
+    nid1, nid2 = divmod(pci, 3)
+    m0, m1 = 15 * (nid1 // 112) + 5 * nid2, nid1 % 112
+    yield {k - 64: 1 - 2 * pss[(k + 43 * nid2) % 127] for k in range(127)}
     for symbol in range(1, 4):
         grid = {}
         for k in range(240):
             if symbol != 2 or k < 48 or k >= 192:
-                grid[k - 120] = next(pilots if k % 4 == PCI % 4 else data)
+                grid[k - 120] = next(pilots if k % 4 == pci % 4 else data)
             elif 56 <= k <= 182:
                 m = k - 56
-                grid[k - 120] = (1 - 2 * sss_a[m]) * (1 - 2 * sss_b[(m + 28) % 127])
+                grid[k - 120] = (1 - 2 * sss_a[(m + m0) % 127]) * (1 - 2 * sss_b[(m + m1) % 127])
         yield grid
 
 
@@ -135,7 +137,7 @@ def put_symbol(capture, grid, start, cp, fs):
     return start + cp + FFT
 
 
-def waveform(invert=0, n78=False):
+def waveform(invert=0, n78=False, *, pdsch_codeword=None):
     fs, cp0 = (2 * FS, 44) if n78 else (FS, 40)
     half_frame_slots = 10 if n78 else 5
     pdcch_start = PDCCH_START + (half_frame_slots - 5) * SLOT_SAMPLES
@@ -148,7 +150,7 @@ def waveform(invert=0, n78=False):
     coreset_first_sc = CORESET_FIRST_SC + (12 if n78 else 0)
     for grid, cp in zip(pdcch_symbols(coreset_first_sc), (cp0, 36)):
         start = put_symbol(capture, grid, start, cp, fs)
-    for symbol, grid in enumerate(pdsch_symbols(invert, n78, coreset_first_sc), 2):
+    for symbol, grid in enumerate(pdsch_symbols(invert, n78, coreset_first_sc, codeword=pdsch_codeword), 2):
         start = put_symbol(capture, grid, start, 40 if symbol == 7 and not n78 else 36, fs)
     return capture
 

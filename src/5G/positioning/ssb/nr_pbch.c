@@ -1,4 +1,5 @@
 #include "nr_pos_api.h"
+#include "nr_pbch_frontend.h"
 #include "nr_pbch_profile.h"
 
 #include <math.h>
@@ -54,7 +55,7 @@ const uint8_t *nr_polar_subblock_interleaver_32(void)
   return g_subblock_perm;
 }
 
-static void nr_pbch_gen_prbs(uint32_t c_init, uint8_t *c, uint32_t len)
+static int nr_pbch_gen_prbs(uint32_t c_init, uint8_t *c, uint32_t len)
 {
   enum { NC = 1600 };
   const uint32_t need = NC + len + 31U;
@@ -63,10 +64,7 @@ static void nr_pbch_gen_prbs(uint32_t c_init, uint8_t *c, uint32_t len)
   if (!x1 || !x2) {
     free(x1);
     free(x2);
-    if (c) {
-      memset(c, 0, sizeof(*c) * (size_t)len);
-    }
-    return;
+    return -1;
   }
 
   x1[0] = 1U;
@@ -83,6 +81,7 @@ static void nr_pbch_gen_prbs(uint32_t c_init, uint8_t *c, uint32_t len)
 
   free(x1);
   free(x2);
+  return 0;
 }
 
 static uint32_t nr_crc24c_bits(const uint8_t *bits, uint32_t len)
@@ -243,7 +242,7 @@ static void nr_pbch_payload_deinterleave(const uint8_t *in32, uint8_t *out32)
   }
 }
 
-static void nr_pbch_payload_scramble(uint16_t pci, uint16_t sfn, uint8_t *bits32)
+static int nr_pbch_payload_scramble(uint16_t pci, uint16_t sfn, uint8_t *bits32)
 {
   uint8_t tmp32[NR_PBCH_A];
   uint8_t mask[NR_PBCH_A];
@@ -252,7 +251,7 @@ static void nr_pbch_payload_scramble(uint16_t pci, uint16_t sfn, uint8_t *bits32
   const uint32_t v = (uint32_t)((sfn >> 1) & 3U);
 
   nr_pbch_payload_interleave(bits32, tmp32, mask);
-  nr_pbch_gen_prbs((uint32_t)pci, c, (v + 1U) * 29U);
+  if (nr_pbch_gen_prbs((uint32_t)pci, c, (v + 1U) * 29U)) return -1;
   for (uint32_t i = 0; i < NR_PBCH_A; i++) {
     if (!mask[i]) {
       continue;
@@ -261,6 +260,7 @@ static void nr_pbch_payload_scramble(uint16_t pci, uint16_t sfn, uint8_t *bits32
     j++;
   }
   memcpy(bits32, tmp32, sizeof(tmp32));
+  return 0;
 }
 
 static int nr_pbch_payload_descramble(uint16_t pci, const uint8_t *scrambled32,
@@ -281,7 +281,7 @@ static int nr_pbch_payload_descramble(uint16_t pci, const uint8_t *scrambled32,
   memset(ref_plain, 0, sizeof(ref_plain));
   nr_pbch_payload_interleave(ref_plain, ref_il, mask);
   v = (uint32_t)(scrambled32[24] & 1U) | ((uint32_t)(scrambled32[6] & 1U) << 1U);
-  nr_pbch_gen_prbs((uint32_t)pci, c, (v + 1U) * 29U);
+  if (nr_pbch_gen_prbs((uint32_t)pci, c, (v + 1U) * 29U)) return -1;
   for (uint32_t i = 0; i < NR_PBCH_A; i++) {
     if (!mask[i]) {
       continue;
@@ -499,13 +499,8 @@ static void nr_pbch_quantize_llr_int16(const float *in, int16_t *out, uint32_t l
     return;
   }
   for (uint32_t i = 0U; i < len; i++) {
-    int32_t q = (int32_t)lroundf(in[i]);
-    if (q > 32) {
-      q = 32;
-    } else if (q < -32) {
-      q = -32;
-    }
-    out[i] = (int16_t)q;
+    /* A near-noiseless grid can yield LLRs beyond the integer range. */
+    out[i] = in[i] > 32.0f ? 32 : in[i] < -32.0f ? -32 : (int16_t)lroundf(in[i]);
   }
 }
 
@@ -820,7 +815,8 @@ static double nr_pbch_oai_compute_llr(double a, double b)
   const double x = fabs(a + b);
   const double y = fabs(a - b);
   const double minab = (fabs(a) < fabs(b)) ? fabs(a) : fabs(b);
-  return s * (minab + log1p(exp(-x)) - log1p(exp(-y)));
+  /* The log terms already reflect the relative sign through |a+b| and |a-b|. */
+  return s * minab + log1p(exp(-x)) - log1p(exp(-y));
 }
 
 static void nr_pbch_oai_update_bit(uint8_t list_size,
@@ -1001,38 +997,38 @@ static uint8_t nr_pbch_lmax_normalize(uint8_t lmax)
   return (lmax == 4U || lmax == 8U || lmax == 64U) ? lmax : 8U;
 }
 
-static void nr_pbch_codeword_scramble(uint16_t pci, uint8_t ssb_idx, uint8_t lmax, uint8_t *bits)
+static int nr_pbch_codeword_scramble(uint16_t pci, uint8_t ssb_idx, uint8_t lmax, uint8_t *bits)
 {
   const uint8_t norm_lmax = nr_pbch_lmax_normalize(lmax);
   const uint32_t nu = (uint32_t)((norm_lmax == 4U) ? (ssb_idx & 3U) : (ssb_idx & 7U));
   uint8_t *c = (uint8_t *)malloc(sizeof(*c) * (size_t)((nu + 1U) * NR_PBCH_E));
-  if (!c || !bits) {
+  if (!c || !bits || nr_pbch_gen_prbs(pci, c, (nu + 1U) * NR_PBCH_E)) {
     free(c);
-    return;
+    return -1;
   }
-  nr_pbch_gen_prbs((uint32_t)pci, c, (nu + 1U) * NR_PBCH_E);
   for (uint32_t i = 0; i < NR_PBCH_E; i++) {
     bits[i] ^= c[nu * NR_PBCH_E + i];
   }
   free(c);
+  return 0;
 }
 
-static void nr_pbch_codeword_descramble_llr(uint16_t pci, uint8_t ssb_idx, uint8_t lmax, float *llr)
+static int nr_pbch_codeword_descramble_llr(uint16_t pci, uint8_t ssb_idx, uint8_t lmax, float *llr)
 {
   const uint8_t norm_lmax = nr_pbch_lmax_normalize(lmax);
   const uint32_t nu = (uint32_t)((norm_lmax == 4U) ? (ssb_idx & 3U) : (ssb_idx & 7U));
   uint8_t *c = (uint8_t *)malloc(sizeof(*c) * (size_t)((nu + 1U) * NR_PBCH_E));
-  if (!c || !llr) {
+  if (!c || !llr || nr_pbch_gen_prbs(pci, c, (nu + 1U) * NR_PBCH_E)) {
     free(c);
-    return;
+    return -1;
   }
-  nr_pbch_gen_prbs((uint32_t)pci, c, (nu + 1U) * NR_PBCH_E);
   for (uint32_t i = 0; i < NR_PBCH_E; i++) {
     if (c[nu * NR_PBCH_E + i]) {
       llr[i] = -llr[i];
     }
   }
   free(c);
+  return 0;
 }
 
 uint32_t nr_pbch_dmrs_re_positions(uint8_t v, uint16_t *rel_idx, uint8_t *sym_idx,
@@ -1095,11 +1091,9 @@ uint32_t nr_pbch_data_re_positions(uint8_t v, uint16_t *rel_idx, uint8_t *sym_id
   return pos;
 }
 
-int nr_pbch_bch_encode(uint16_t pci, uint8_t ssb_idx, uint16_t sfn, uint8_t hrf,
-                       uint32_t mib_payload, uint8_t *coded_bits, uint32_t max_bits)
+static int encode_scrambled(uint16_t pci, uint8_t ssb_idx, uint8_t lmax,
+                            const uint8_t *payload_scr, uint8_t *coded_bits)
 {
-  uint8_t payload_plain[NR_PBCH_A];
-  uint8_t payload_scr[NR_PBCH_A];
   uint8_t payload_crc[NR_PBCH_K];
   uint8_t payload_il[NR_PBCH_K];
   uint16_t info_pos[NR_PBCH_K];
@@ -1108,13 +1102,6 @@ int nr_pbch_bch_encode(uint16_t pci, uint8_t ssb_idx, uint16_t sfn, uint8_t hrf,
   uint8_t d[NR_PBCH_N];
   uint8_t y[NR_PBCH_N];
 
-  if (!coded_bits || max_bits < NR_PBCH_E) {
-    return -1;
-  }
-
-  nr_pbch_build_payload_bits(sfn, hrf, mib_payload, payload_plain);
-  memcpy(payload_scr, payload_plain, sizeof(payload_scr));
-  nr_pbch_payload_scramble(pci, sfn, payload_scr);
   nr_pbch_append_crc24c(payload_scr, payload_crc);
   nr_polar_input_interleave(payload_crc, NR_PBCH_K, payload_il);
 
@@ -1126,8 +1113,27 @@ int nr_pbch_bch_encode(uint16_t pci, uint8_t ssb_idx, uint16_t sfn, uint8_t hrf,
   nr_polar_encode_n(u, NR_PBCH_N, d);
   nr_pbch_subblock_interleave(d, y);
   nr_pbch_rate_match_encode(y, coded_bits);
-  nr_pbch_codeword_scramble(pci, ssb_idx, 8U, coded_bits);
+  if (nr_pbch_codeword_scramble(pci, ssb_idx, lmax, coded_bits)) return -1;
   return (int)NR_PBCH_E;
+}
+
+int nr_pbch_bch_encode(uint16_t pci, uint8_t ssb_idx, uint16_t sfn, uint8_t hrf,
+                       uint32_t mib_payload, uint8_t *coded_bits, uint32_t max_bits)
+{
+  uint8_t payload[NR_PBCH_A];
+  if (!coded_bits || max_bits < NR_PBCH_E) return -1;
+  nr_pbch_build_payload_bits(sfn, hrf, mib_payload, payload);
+  if (nr_pbch_payload_scramble(pci, sfn, payload)) return -1;
+  return encode_scrambled(pci, ssb_idx, 8U, payload, coded_bits);
+}
+
+int nr_pbch_reencode(const nr_sync_state_t *sync, uint8_t bits[NR_PBCH_LLR_LEN])
+{
+  uint8_t payload[NR_PBCH_A];
+  if (!sync || !bits || !sync->pbch_ref_valid || !sync->pbch_ok || !sync->mib_ok) return -1;
+  for (unsigned i = 0; i < NR_PBCH_A; ++i)
+    payload[i] = (sync->pbch_scrambled >> (NR_PBCH_A - 1U - i)) & 1U;
+  return encode_scrambled(sync->pci, sync->ssb_index, sync->pbch_lmax, payload, bits);
 }
 
 int nr_pbch_bch_decode(const float *llr, uint32_t llr_len, nr_sync_state_t *sync)
@@ -1142,21 +1148,37 @@ int nr_pbch_bch_decode(const float *llr, uint32_t llr_len, nr_sync_state_t *sync
   uint16_t sfn = 0U;
   uint32_t mib = 0U;
 
+  if (sync) sync->pbch_ref_valid = 0;
   if (!llr || llr_len < NR_PBCH_E || !sync) {
     return -1;
   }
 
   memcpy(llr_scr, llr, sizeof(llr_scr));
 
-  nr_pbch_codeword_descramble_llr(sync->pci, sync->ssb_index, sync->pbch_lmax, llr_scr);
+  if (nr_pbch_codeword_descramble_llr(sync->pci, sync->ssb_index, sync->pbch_lmax, llr_scr)) return -1;
   nr_pbch_rate_match_decode(llr_scr, llr_rm);
   nr_pbch_subblock_deinterleave_llr(llr_rm, llr_sub);
+
+  /* The all-zero word satisfies the linear CRC. Reject erasures, and
+   * bypass integer decoding when rounding would erase every soft bit. */
+  float peak = 0.0f;
+  for (uint32_t i = 0; i < NR_PBCH_N; ++i) {
+    if (!isfinite(llr_sub[i])) {
+      return -1;
+    }
+    if (fabsf(llr_sub[i]) > peak) {
+      peak = fabsf(llr_sub[i]);
+    }
+  }
+  if (peak == 0.0f) {
+    return -1;
+  }
 
   nr_pbch_build_info_set(info_pos, frozen);
   const int profile = nr_pbch_profile_enabled();
   const clock_t int16_start = nr_pbch_profile_start(profile);
-  const int int16_rc = nr_pbch_oai_generic_decoder_int16(llr_sub, frozen, info_pos,
-                                                         payload_crc, payload_plain, sync->pci);
+  const int int16_rc = peak < 0.5f ? -1 :
+      nr_pbch_oai_generic_decoder_int16(llr_sub, frozen, info_pos, payload_crc, payload_plain, sync->pci);
   nr_pbch_profile_end("polar_int16", int16_start);
   if (int16_rc != 0) {
     const clock_t scl_start = nr_pbch_profile_start(profile);
@@ -1184,6 +1206,11 @@ int nr_pbch_bch_decode(const float *llr, uint32_t llr_len, nr_sync_state_t *sync
   sync->sfn = sfn;
   sync->slot = payload_plain[28] ? 10U : 0U;
   sync->mib_payload = mib;
+  /* Preserve exactly what passed the CRC. Rebuilding from the MIB and
+   * SFN alone loses e.g. the high bit of the SSB subcarrier offset. */
+  sync->pbch_scrambled = 0U;
+  for (unsigned i = 0; i < NR_PBCH_A; ++i)
+    sync->pbch_scrambled = (sync->pbch_scrambled << 1U) | payload_crc[i];
   nr_pbch_parse_mib_bits(payload_plain, sync);
   sync->mib_ok = 1U;
   return 0;

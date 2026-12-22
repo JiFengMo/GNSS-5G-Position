@@ -1,4 +1,4 @@
-"""Same-frame PRS minus measured SSB delay for one verified 20 MHz replay."""
+"""Same-frame PRS minus measured SSB delay for one verified 20/40 MHz replay."""
 import json
 import math
 from pathlib import Path
@@ -23,7 +23,9 @@ def summarize(report, observations, session):
     """
     if not session or report.get("session", session) != session:
         raise ValueError("wrong PRS session")
-    schedule = estimate._schedule(report["windows"])
+    profile = estimate._profile(report.get("rb", 48))
+    estimate._rate(report["tx_hz"], profile.fs)
+    schedule = estimate._schedule(report["windows"], profile.period)
     first_sfn, _, first_tick = schedule[0]
     measured = {}
     for obs in observations:
@@ -34,9 +36,9 @@ def summarize(report, observations, session):
         tick = obs["tx_tick"]
         if isinstance(tick, str) and tick.isascii() and tick.isdecimal():
             tick = int(tick)
-        prs_tick = estimate._uint(tick) + estimate.PREDICT
+        prs_tick = estimate._uint(tick) + profile.predict
         # Check the grid even for extra SSBs beyond the PRS recording edges.
-        offset, remainder = divmod(prs_tick - first_tick, estimate.PERIOD)
+        offset, remainder = divmod(prs_tick - first_tick, profile.period)
         if remainder or estimate._uint(obs["sfn"]) != (first_sfn + 2*offset) % 1024:
             raise ValueError("inconsistent SSB tick or SFN")
         if prs_tick in measured:
@@ -52,7 +54,7 @@ def summarize(report, observations, session):
         prs = _delay(w["raw_ns"])
         if tick in measured:
             ssb = measured[tick]
-            windows.append(dict(sfn=sfn, tx_prs_cp_tick=tick, tx_ssb_cp_tick=tick-estimate.PREDICT,
+            windows.append(dict(sfn=sfn, tx_prs_cp_tick=tick, tx_ssb_cp_tick=tick-profile.predict,
                                 prs_ns=prs, ssb_ns=ssb, delta_ns=prs-ssb))
     if valid != report["valid"]:
         raise ValueError("incorrect PRS detection count")

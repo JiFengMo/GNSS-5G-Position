@@ -383,6 +383,12 @@ static void nr_dci10_parse_fields(nr_pdcch_dci10_si_obs_t *dci, nr_dci10_kind_t 
     dci->redundancy_version = (uint8_t)nr_dci_payload_read(dci->payload, &pos, 2U);
     if (kind == dci_si) {
       dci->system_info_indicator = (uint8_t)nr_dci_payload_read(dci->payload, &pos, 1U);
+    } else {
+      dci->harq_process_number = (uint8_t)nr_dci_payload_read(dci->payload, &pos, 4U);
+      (void)nr_dci_payload_read(dci->payload, &pos, 2U); /* Reserved DAI. */
+      (void)nr_dci_payload_read(dci->payload, &pos, 2U); /* TPC for PUCCH. */
+      dci->pucch_resource_indicator = (uint8_t)nr_dci_payload_read(dci->payload, &pos, 3U);
+      dci->harq_feedback_timing_indicator = (uint8_t)nr_dci_payload_read(dci->payload, &pos, 3U);
     }
   }
   if (kind != dci_tc && pos > 0U) {

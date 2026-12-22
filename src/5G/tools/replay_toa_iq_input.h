@@ -8,6 +8,10 @@ typedef struct {
   FILE *file;
   uint64_t samples;
   uint64_t origin; /* Replay timing origin, independent of the hardware clock. */
+  uint64_t hardware_start;
+  double hardware_start_frac; /* Fraction of one RX sample, relative to hardware_start. */
+  int hardware_time_valid;
+  char hardware_rate_hz[64];
   uint32_t read_samples;
   uint32_t ssb_period_ms;
   int nr_band;

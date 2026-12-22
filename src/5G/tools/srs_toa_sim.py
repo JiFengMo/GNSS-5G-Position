@@ -33,6 +33,9 @@ class Profile:
 
 
 PROFILE = Profile()
+# Single-symbol 24-RB laboratory waveform. The three-receiver simulation
+# keeps its original 52-RB profile and its associated sample-to-time scale.
+LAB_PROFILE = Profile(nfft=512, cp_samples=36, c_srs=6, rb_count=24, first_bin=-144)
 SAMPLE_NS = 1e9 / PROFILE.sample_rate_hz
 LIGHT_M_PER_NS = 0.299792458
 SEARCH_SAMPLES = (0, 64)
@@ -46,46 +49,80 @@ CLOCK_SAMPLES = np.array([0.5, 2.75, -1.5])
 METHODS = ("strongest", "earliest")
 
 
-def reference():
-    """TS 38.211 V17.10.0 §5.2.2.1 and §6.4.1.4.2–3 for the fixed profile."""
-    count = PROFILE.rb_count * 12 // PROFILE.comb
-    prime = 311  # Largest prime below 312.
-    group = PROFILE.sequence_id % 30
+def validate_profile(profile):
+    # TS 38.211 V17.10.0 Table 6.4.1.4.3-1, B_SRS=0. Keep the FFT/CP
+    # choices coupled to the two supported sample rates.
+    if (any(not isinstance(v, (int, np.integer)) or isinstance(v, bool) for v in vars(profile).values())
+            or (profile.scs_hz, profile.port, profile.b_srs, profile.comb) != (30_000, 1000, 0, 2)
+            or (profile.nfft, profile.cp_samples, profile.c_srs, profile.rb_count)
+            not in ((1024, 72, 14, 52), (512, 36, 6, 24))
+            or not 8 <= profile.symbol <= 13
+            or not 0 <= profile.comb_offset < 2 or not 0 <= profile.cyclic_shift < 8
+            or not 0 <= profile.sequence_id <= 1023):
+        raise ValueError("unsupported single-symbol SRS profile")
+    if profile.first_bin < -profile.nfft // 2 or profile.first_bin + 12 * profile.rb_count > profile.nfft // 2:
+        raise ValueError("SRS allocation exceeds the IQ band")
+
+
+def reference(profile=PROFILE):
+    """TS 38.211 V17.10.0 §5.2.2.1 and §6.4.1.4.2–3, 24 or 52 RB and comb-2."""
+    validate_profile(profile)
+    count = profile.rb_count * 12 // profile.comb
+    prime = {144: 139, 312: 311}[count]  # Largest prime below the sequence length.
+    group = profile.sequence_id % 30
     root = math.floor(prime * (group + 1) / 31 + 0.5)  # v=0, neither hopping.
     index = np.arange(count) % prime
-    sequence = np.exp(-1j * np.pi * root * index * (index + 1) / prime)
-    bins = PROFILE.first_bin + PROFILE.comb_offset + PROFILE.comb * np.arange(count)
+    tones = np.arange(count)
+    rotation = 2 * np.pi * profile.cyclic_shift * tones / 8
+    sequence = np.exp(1j * (rotation - np.pi * root * index * (index + 1) / prime))
+    bins = profile.first_bin + profile.comb_offset + profile.comb * tones
     return bins, sequence
 
 
-def receive(bins, sequence, paths, clock_samples, snr_db, rng):
+def _check_comb(bins, sequence, profile):
+    validate_profile(profile)
+    count = profile.rb_count * 12 // profile.comb
+    # Keep the signed bin positions supplied by the caller for shifted allocations.
+    if (bins.shape != (count,) or not np.issubdtype(bins.dtype, np.signedinteger)
+            or bins[0] < -profile.nfft // 2 or bins[-1] >= profile.nfft // 2
+            or not np.all(np.diff(bins.astype(np.int64, copy=False)) == profile.comb)
+            or sequence.shape != (count,) or not np.all(np.isfinite(sequence))
+            or np.any(sequence == 0)):
+        raise ValueError("invalid SRS comb or reference sequence for this profile")
+
+
+def receive(bins, sequence, paths, clock_samples, snr_db, rng, profile=PROFILE):
     """Sample the useful OFDM window after a linear channel whose support fits the CP."""
-    spectrum = np.zeros(PROFILE.nfft, dtype=complex)
+    _check_comb(bins, sequence, profile)
+    spectrum = np.zeros(profile.nfft, dtype=complex)
     response = np.zeros(len(bins), dtype=complex)
     for delay, gain in paths:
         total = delay + clock_samples
-        if not 0 <= total < PROFILE.cp_samples:
+        if not 0 <= total < profile.cp_samples:
             raise ValueError("effective path delay must fit the known CP window")
-        response += gain * np.exp(-2j * np.pi * bins * total / PROFILE.nfft)
-    spectrum[bins % PROFILE.nfft] = sequence * response
+        response += gain * np.exp(-2j * np.pi * bins * total / profile.nfft)
+    spectrum[bins % profile.nfft] = sequence * response
     useful = np.fft.ifft(spectrum, norm="ortho")
     if snr_db is not None:
         # per occupied RE, with unit channel gain and a unitary FFT
         sigma = 10 ** (-snr_db / 20) / np.sqrt(2)
-        useful += sigma * (rng.standard_normal(PROFILE.nfft) + 1j * rng.standard_normal(PROFILE.nfft))
+        useful += sigma * (rng.standard_normal(profile.nfft) + 1j * rng.standard_normal(profile.nfft))
     return useful
 
 
-def estimate(useful, bins, sequence, search=SEARCH_SAMPLES):
+def estimate(useful, bins, sequence, search=SEARCH_SAMPLES, profile=PROFILE):
     """Estimate delay from the de-spread comb. Its delay response repeats every NFFT/K_TC."""
-    period = PROFILE.nfft // PROFILE.comb
+    _check_comb(bins, sequence, profile)
+    if np.shape(useful) != (profile.nfft,) or not np.all(np.isfinite(useful)):
+        raise ValueError("need one finite SRS useful symbol matching the selected FFT")
+    period = profile.nfft // profile.comb
     start, end = search
     if not 0 <= start < end < period:
         raise ValueError("search must stay inside one comb delay period")
     spectrum = np.fft.fft(useful, norm="ortho")
-    indices = bins % PROFILE.nfft
+    indices = bins % profile.nfft
     channel = spectrum[indices] / sequence
-    unused = np.ones(PROFILE.nfft, dtype=bool)
+    unused = np.ones(profile.nfft, dtype=bool)
     unused[indices] = False
     delay_noise = np.sqrt(np.mean(abs(spectrum[unused]) ** 2) / len(indices))
     grid_size = period * OVERSAMPLE

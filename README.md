@@ -1,6 +1,22 @@
 # 北斗—5G 融合定位工程
 
-[20 MHz 下行 PRS 离线回放](src/5G/docs/prs_replay.md) 提供合成 IQ 示例，可逐窗对比三种检测方法及同帧 PRS−SSB 时延差。运行示例只需 Python 和 NumPy。
+## 5G 离线实验入口
+
+| 任务 | 入口 |
+|---|---|
+| 在 20 / 40 MHz 下生成和回放 PRS、SRS，对比主峰、相位斜率与首径估计 | [单向测时说明](src/5G/docs/nr_toa_offline.md) · [统一命令行](src/5G/tools/nr_toa.py) |
+| 用合成 IQ 复核首窗回溯和同帧 PRS−SSB 时延差 | [20 MHz 下行 PRS 回放](src/5G/docs/prs_replay.md) |
+| 检查两档带宽的 PRS 资源映射 | [C 和 Python 栅格核对](src/5G/tools/oai_prs_wide/README.md) |
+| 在模拟接收流中验证增益变化、控制日志和过渡窗口 | [合成接收流](src/5G/tools/prs20/check_rx_gain_stream.py) · [增益审计](ui/rx_gain_audit.py) |
+
+先在工程根目录运行下面的纯离线示例。需要 Python 3.10 或更高版本和 NumPy。每次使用新的输出目录。仿真与实测分开保存，请将设备序列号、现场网络配置和原始录波保留在本机。
+
+```sh
+python -B src/5G/tools/nr_toa.py --signal prs --bandwidth-mhz 40 --out log/prs40-demo
+python -B src/5G/tools/nr_toa.py --signal srs --bandwidth-mhz 40 --out log/srs40-demo
+```
+
+## 工程概览
 
 5G 提供接收、SSB 同步、TOA 测量与本机浏览器监看。GNSS 已支持北斗 B1C 捕获、连续跟踪、电文与星历、卫星位置和钟差、统一采样历元伪距及单点定位，核心算法经过 MATLAB 基线对照。独立北斗脚本默认启动 B210 实采和实时 UI，也保留显式离线验证与结果回看。实采链路已在 UHD 4.6 环境编译并通过模拟流程测试，目标 B210 射频和持续运行性能尚待验收。GNSS 默认不参与 5G 构建，LDPC 纠错尚未实现。
 
@@ -76,7 +92,7 @@ ctest --preset radio
 
 也可直接运行 `cmake -S . -B build/offline -DBDS5G_BUILD_RADIO=OFF`。默认只构建 5G；`BDS5G_BUILD_GNSS` 和 `BDS5G_BUILD_FUSION` 默认均为 OFF。
 
-输出位于 `build/<预设名>/src/5G/`：`nr-config-check`、`replay_toa_iq`、9 个测试程序；radio 预设额外生成 `nr-toa-uesoftmodem` 和 `nr-ssb-anchor`。找到 Python 3.9+ 时还会注册 UI 服务测试。Windows/MinGW 仅用于离线验证，在线设备链路以 Linux 为准。
+输出位于 `build/<预设名>/src/5G/`：`nr-config-check`、`replay_toa_iq`、9 个测试程序；radio 预设额外生成 `nr-toa-uesoftmodem` 和 `nr-ssb-anchor`。找到 Python 3.9+ 时还会注册 UI 服务测试。Windows/MinGW 用于 C/C++ 离线验证，完整在线接收机以 Linux 为准。独立的 Python 原始 IQ 采集支持 Windows 和 Linux。
 
 ## 配置与运行
 
@@ -101,6 +117,8 @@ nr_config = 5G/ue.toa.ssb.usrpb210.n1_422910_pci84.precise.f
 默认仍选用原始 `ue.toa.ssb.usrpb210` 配置，频率为 3600 MHz。实际实验请选择已经验证的对应配置。北斗独立脚本读取 `gnss_config`；5G 程序不会启动北斗或融合模块，统一调度启用项仍预留。
 
 OAI 等依赖说明、实验工具用法见 [5G 说明](src/5G/docs/README.md)，本次调整与验证范围见 [整理记录](src/5G/docs/reorganization.md)。含硬件加速内容的原版本保存在 `codex/fpga-preserved` 分支。
+
+共时钟双机 SSB 记录可通过 [OAI 事件提取](src/5G/tools/oai_toa_events.py) 和 [单程时延解算](src/5G/tools/ssb_one_way.py) 复核。计算前请核实发送时标与接收日志对应同一轮。
 
 ## 北斗 B1C 离线捕获
 
@@ -128,7 +146,7 @@ UI 与接收程序运行在同一台 Linux 电脑，共用一个主配置。UI �
 sh run_5G_only.sh
 ```
 
-只采集原始 IQ 使用 `sh run_5G_only.sh --capture-iq`，专用配置为 [config/5G/iq_capture.f](config/5G/iq_capture.f)，默认 n1/PCI84 场景、3 秒、约 368.64 MB；先用 `sh run_5G_only.sh --capture-iq --check` 检查配置和空间。该模式直接调用 UHD 的 RX 接口，不解调、不启动 UI，输出 IQ、实际参数、逐块硬件时间与完整性状态。详情见 [原始 IQ 采集](src/5G/docs/raw_iq_capture.md)。
+独立原始 IQ 采集支持 Windows 和 Linux。Windows 用 `py -3 ui/capture_iq.py --check-runtime`，Linux 用 `sh run_5G_only.sh --capture-iq --check-runtime`，两者都只检查运行环境。去掉检查选项会实际接收。请将 [n1 配置](config/5G/iq_capture.f) 复制到本地目录，按设备修改后用 `--config` 指定该副本。数据格式见 [原始 IQ 采集](src/5G/docs/raw_iq_capture.md)。
 
 脚本自动读取主配置、按 `radio` 预设增量编译（最多两个并行编译任务）、检查接收配置并启动接收机和 UI。请在本机浏览器打开脚本打印的地址，默认 <http://127.0.0.1:8765>。按 Ctrl+C 停止本次启动的两个进程；任一进程退出时脚本也会停止另一个。终端日志保存在 `log/launcher/<时间>-<进程号>/`，其中 `receiver.log` 为接收输出，`ui.log` 为服务输出；监看记录仍在配置指定的目录。锚点发射程序仍需单独启动。
 
@@ -189,7 +207,7 @@ python3 ui/server.py --config config/config.f
 
 所有运行日志集中在根目录 `log/`，程序会自动创建所需子目录。接收机延迟 CSV、锚点 `tx_event.csv`、IQ 诊断和启动脚本的标准输出/错误均使用这里；历史采样、日志移至本机 `log/archive/`。整个 `log/` 被 Git 忽略，复制给 Linux 测试电脑时可以按需携带，提交 GitHub 时不包含这些数据。
 
-WSL 的用途是提前做 Linux 编译、离线算法回归和配置检查；实际 USRP 同步、USB 流量与射频性能仍在原 Linux 测试电脑上验证。本机 Ubuntu 24.04 WSL 已有 GCC/G++、CMake、Ninja、FFTW3 和 UHD 4.6 开发库，并已用于本次构建。Windows 和 Linux 的构建产物应使用不同目录。
+WSL 用于 Linux 编译、离线算法回归和配置检查。Windows 原生采集与 Linux 采集需在各自连接的 USRP 上分别验证同步、USB 流量与射频性能。本机 Ubuntu 24.04 WSL 已有 GCC/G++、CMake、Ninja、FFTW3 和 UHD 4.6 开发库，并已用于本次构建。Windows 和 Linux 的构建产物应使用不同目录。
 
 此前日志整理阶段已直接使用本机 WSL GCC 13.3 编译并运行 8 项离线测试（含日志路径测试及融合 WLS），全部通过；两个在线 C 入口的语法检查、主配置加载、启动脚本的标准输出/错误日志归档检查也通过。这是 UI 增加之前的验证记录，不能替代本版 UI 的 Linux 实机检查。对应编译产物位于本机 `build/wsl-gcc/`，验证日志位于 `log/build/wsl-gcc-<时间>/`。
 

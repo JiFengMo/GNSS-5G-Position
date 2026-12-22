@@ -1,15 +1,11 @@
 #include "nr_pos_types.h"
 #include "nr_pos_api.h"
+#include "nr_ssb_fft.h"
 
 #include <math.h>
 #include <string.h>
 
-typedef struct {
-  double r;
-  double i;
-} ssb_fft_sample_t;
-
-static void ssb_fft(ssb_fft_sample_t *samples, uint32_t nfft)
+void nr_ssb_fft_forward(nr_ssb_fft_sample_t *samples, uint32_t nfft)
 {
   for (uint32_t n = 1U, rev = 0U; n < nfft; ++n) {
     uint32_t bit = nfft >> 1U;
@@ -19,7 +15,7 @@ static void ssb_fft(ssb_fft_sample_t *samples, uint32_t nfft)
     }
     rev ^= bit;
     if (n < rev) {
-      const ssb_fft_sample_t tmp = samples[n];
+      const nr_ssb_fft_sample_t tmp = samples[n];
       samples[n] = samples[rev];
       samples[rev] = tmp;
     }
@@ -34,7 +30,7 @@ static void ssb_fft(ssb_fft_sample_t *samples, uint32_t nfft)
         const uint32_t right = left + half;
         const double r = samples[right].r * c - samples[right].i * s;
         const double i = samples[right].r * s + samples[right].i * c;
-        samples[right] = (ssb_fft_sample_t){samples[left].r - r, samples[left].i - i};
+        samples[right] = (nr_ssb_fft_sample_t){samples[left].r - r, samples[left].i - i};
         samples[left].r += r;
         samples[left].i += i;
       }
@@ -48,7 +44,7 @@ static void ssb_fft(ssb_fft_sample_t *samples, uint32_t nfft)
 static void ssb_symbol_fft(const c16_t *iq, uint32_t nfft, double offset_bins,
                            double cfo_step, uint32_t fft_offset, cf32_t *re)
 {
-  ssb_fft_sample_t samples[4096]; /* Upper bound in nr_v0_ssb_nfft(). */
+  nr_ssb_fft_sample_t samples[NR_SSB_MAX_NFFT];
   /* CFO uses the SSB-window time origin. Fractional bin translation
    * resets at the first useful sample of each OFDM symbol. */
   const double phase_start = cfo_step * fft_offset;
@@ -56,9 +52,9 @@ static void ssb_symbol_fft(const c16_t *iq, uint32_t nfft, double offset_bins,
   for (uint32_t n = 0U; n < nfft; ++n) {
     const double phase = phase_start + phase_step * n;
     const double c = cos(phase), s = sin(phase);
-    samples[n] = (ssb_fft_sample_t){iq[n].r * c - iq[n].i * s, iq[n].r * s + iq[n].i * c};
+    samples[n] = (nr_ssb_fft_sample_t){iq[n].r * c - iq[n].i * s, iq[n].r * s + iq[n].i * c};
   }
-  ssb_fft(samples, nfft);
+  nr_ssb_fft_forward(samples, nfft);
   for (int rel = 0; rel < NR_SSB_RE_COLS; ++rel) {
     const int sc = rel - 120;
     const uint32_t bin = (uint32_t)(sc < 0 ? (int)nfft + sc : sc);

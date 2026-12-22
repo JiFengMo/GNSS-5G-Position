@@ -50,12 +50,110 @@ static int check_ssb_transform(uint32_t nfft, uint32_t scs_khz, int32_t first_sy
   return 0;
 }
 
+static int check_pss_search(uint32_t nfft, uint32_t count, uint32_t useful_start,
+                            uint8_t nid2, double offset_hz, int target_only)
+{
+  c16_t iq0[9200], iq1[9200] = {{0}};
+  float i[840], q[840];
+  nr_v0_set_ssb_scs_khz(30U);
+  nr_v0_set_ssb_abs_start_symbol(-1);
+  const double fs = nfft * 30000.0;
+  const uint32_t cp = nr_v0_ssb_symbol_cp_len_fs(fs, 0U);
+  nr_v0_pss_build_td_f_fs(nid2, fs, i, q, nfft + cp);
+  for (uint32_t n = 0; n < count; ++n) {
+    iq0[n] = (c16_t){(int16_t)((int)(n % 71U) - 35), (int16_t)((int)(n % 77U) - 38)};
+  }
+  for (uint32_t n = 0; n < nfft; ++n) {
+    const double phase = 2.0 * M_PI * offset_hz * (n + cp) / fs;
+    const double c = cos(phase), s = sin(phase);
+    const double real = i[n + cp] * c - q[n + cp] * s;
+    const double imag = i[n + cp] * s + q[n + cp] * c;
+    i[n] = (float)real;
+    q[n] = (float)imag;
+    /* Most of the correlation energy is on the second populated antenna. */
+    iq1[useful_start + n] = (c16_t){(int16_t)lrint(-18000 * imag), (int16_t)lrint(18000 * real)};
+  }
+  nr_iq_block_t block = {.rx = {iq0, NULL, iq1}, .rx_ant = 3, .fs_hz = fs, .nsamps = count,
+                         .rx_freq_hz = 3.6e9, .ssb_freq_offset_hz = offset_hz,
+                         .target_pci = target_only ? 48 + nid2 : -1};
+  nr_pss_hit_t hits[4];
+  if (nr_ssb_pss_search(&block, hits, 4) != 0 ||
+      hits[0].nid2 != nid2 || hits[0].peak_samp != (int32_t)(useful_start - cp)) {
+    fprintf(stderr, "Unexpected PSS hit NFFT=%u expected useful start %u nid2=%u\n", nfft, useful_start, nid2);
+    return 1;
+  }
+  const c16_t *iq[] = {iq0, iq1};
+  double sum = 0.0, peak = 0.0;
+  uint32_t positions = 0;
+  for (uint32_t start = 0; start + nfft < count; start += 4) {
+    double power = 0.0;
+    for (unsigned ant = 0; ant < 2; ++ant) {
+      double real = 0.0, imag = 0.0;
+      for (uint32_t n = 0; n < nfft; ++n) {
+        const c16_t sample = iq[ant][start + n];
+        real += sample.r * (double)i[n] + sample.i * (double)q[n];
+        imag += sample.i * (double)i[n] - sample.r * (double)q[n];
+      }
+      power += real * real + imag * imag;
+    }
+    sum += power;
+    if (start == useful_start) {
+      peak = power;
+    }
+    ++positions;
+  }
+  const double metric = peak * positions / sum;
+  if (fabs(hits[0].metric - metric) > 1e-6 * metric) {
+    fprintf(stderr, "PSS metric differs from direct correlation at useful start %u\n", useful_start);
+    return 1;
+  }
+  return 0;
+}
+
+static int check_full_pss_list(void)
+{
+  enum { nfft = 512, count = 8192 };
+  c16_t samples[count] = {0};
+  float i[600], q[600];
+  nr_v0_set_ssb_scs_khz(30U);
+  nr_v0_set_ssb_abs_start_symbol(-1);
+  const double fs = nfft * 30000.0;
+  const uint32_t cp = nr_v0_ssb_symbol_cp_len_fs(fs, 0);
+  nr_v0_pss_build_td_f_fs(0, fs, i, q, nfft + cp);
+  /* Four distinct peaks followed by a long quiet tail. No late, weaker
+   * hit may evict the fourth peak once the list is full. */
+  for (unsigned j = 0; j < 4; ++j) {
+    const uint32_t start = 256 + j * 1536;
+    for (unsigned k = 0; k < nfft; ++k) {
+      const double a = 18000.0 - j * 1000.0;
+      samples[start + k] = (c16_t){(int16_t)lrint(a * i[cp + k]), (int16_t)lrint(a * q[cp + k])};
+    }
+  }
+  const nr_iq_block_t blk = {.rx = {samples}, .nsamps = count, .fs_hz = fs,
+                             .rx_freq_hz = 3.6e9, .target_pci = 0};
+  nr_pss_hit_t hits[4];
+  if (nr_ssb_pss_search(&blk, hits, 4)) return 1;
+  for (unsigned j = 0; j < 4; ++j) {
+    if (hits[j].peak_samp != (int32_t)(256 + j * 1536 - cp)) return 1;
+  }
+  return 0;
+}
+
 int main(void)
 {
+  if (check_full_pss_list()) return 35;
   if (check_ssb_transform(512U, 30U, 2, 0.75, 3341.59f) ||
       check_ssb_transform(2048U, 15U, 6, -24.25, -8170.0f) ||
       check_ssb_transform(768U, 30U, -1, 11.0, 0.0f)) {
     return 32;
+  }
+  /* Short scan, both sides of a correlation block boundary, and the last
+   * valid lag of a partial block with a non-power-of-two reference length. */
+  if (check_pss_search(512U, 700U, 128U, 1U, 22500.0, 1) ||
+      check_pss_search(512U, 8767U, 1540U, 0U, 22500.0, 0) ||
+      check_pss_search(512U, 8767U, 1536U, 2U, -9250.5, 1) ||
+      check_pss_search(768U, 9077U, 8308U, 1U, -9250.5, 0)) {
+    return 34;
   }
   nr_v0_set_ssb_scs_khz(30U);
   nr_v0_set_ssb_abs_start_symbol(-1);
@@ -106,6 +204,11 @@ int main(void)
   memset(&pbch_only, 0, sizeof(pbch_only));
   blk.target_pci = -1;
 
+  /* An erased block can look like a CRC-valid all-zero codeword. */
+  memset(llr, 0, sizeof(llr));
+  if (nr_pbch_bch_decode(llr, 864U, &pbch_only) == 0) return 36;
+  llr[0] = NAN;
+  if (nr_pbch_bch_decode(llr, 864U, &pbch_only) == 0) return 37;
   pbch_only.pci = 1U;
   pbch_only.ssb_index = NR_V0_SYNTH_PBCH_SSB_IDX;
   if (nr_pbch_bch_encode(pbch_only.pci, NR_V0_SYNTH_PBCH_SSB_IDX,
@@ -184,6 +287,16 @@ int main(void)
     if (dmrs_metric < 0.90f || dmrs_metric > 1.01f) {
       return 29;
     }
+    for (unsigned s = 1; s <= 3; ++s) {
+      const double a = 0.5 * M_PI * s;
+      for (unsigned k = 0; k < NR_SSB_RE_COLS; ++k) {
+        const cf32_t z = grid.re[s][k];
+        grid.re[s][k] = (cf32_t){(float)(z.r * cos(a) - z.i * sin(a)),
+                                 (float)(z.r * sin(a) + z.i * cos(a))};
+      }
+    }
+    if (fabsf(nr_ssb_pbch_dmrs_corr_metric(&grid, sync.pci, NR_V0_SYNTH_PBCH_SSB_IDX, 0U) -
+              dmrs_metric) > 1e-5f) return 38;
   }
   {
     nr_sync_state_t target_sync = sync;

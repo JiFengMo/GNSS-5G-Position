@@ -14,13 +14,17 @@ from replay_rar import css_context
 
 
 CONTENTION_TIMERS = {f"sf{value}": value for value in range(8, 65, 8)}
-TC_TB = re.compile(r"msg4_tb: frame=(\d+) slot=(\d+) end_sample=(\d+) hex=([0-9a-f]+)")
+FEEDBACK_FIELDS = ("pdcch_sfn", "pdcch_slot", "first_cce", "n_cce_total", "harq_process_number",
+                   "pucch_resource_indicator", "harq_feedback_timing_indicator")
+TC_TB = re.compile(r"msg4_tb: frame=(?P<sfn>\d+) slot=(?P<slot>\d+) end_sample=(?P<end>\d+) "
+                   + "(?:" + "".join(rf"{field}=(?P<{field}>\d+) " for field in FEEDBACK_FIELDS) + ")?"
+                   + r"hex=(?P<tb>[0-9a-f]+)")
 CR_IDENTITY = 62
 
 
-def contention_identity(data):
-    """Parse the supported DL-SCH subPDUs and return its one identity CE."""
-    identity = None
+def parse_dl_sch(data):
+    """Return the contention identity CE and DL-CCCH SDU from Msg4."""
+    identity = ccch = None
     cursor = 0
     while cursor < len(data):
         header = data[cursor]
@@ -44,12 +48,20 @@ def contention_identity(data):
             length = int.from_bytes(data[cursor:cursor + width], "big")
             if not length:
                 raise ValueError("empty DL-SCH SDU")
+            if lcid == 0:
+                if ccch is not None:
+                    raise ValueError("duplicate DL-CCCH SDU")
+                ccch = data[cursor + width:cursor + width + length]
             cursor += width + length
         else:
             raise ValueError("unsupported DL-SCH subPDU")
         if cursor > len(data):
             raise ValueError("truncated DL-SCH subPDU")
-    return identity
+    return identity, ccch
+
+
+def contention_identity(data):
+    return parse_dl_sch(data)[0]
 
 
 def build_plan(sib, rar, msg3, point_a_bin):
@@ -87,12 +99,12 @@ def build_plan(sib, rar, msg3, point_a_bin):
 def interpret_scan(log, report):
     lines = log.splitlines()
     blocks = (match for line in lines if (match := TC_TB.fullmatch(line)))
-    first = min(blocks, key=lambda match: int(match[3]), default=None)
+    first = min(blocks, key=lambda match: int(match["end"]), default=None)
     if first:
-        result = {**report, "msg4_sfn": int(first[1]), "msg4_slot": int(first[2]),
-                  "msg4_end_sample": int(first[3]), "tb_hex": first[4]}
+        result = {**report, "msg4_sfn": int(first["sfn"]), "msg4_slot": int(first["slot"]),
+                  "msg4_end_sample": int(first["end"]), "tb_hex": first["tb"]}
         try:
-            identity = contention_identity(bytes.fromhex(first[4]))
+            identity, ccch = parse_dl_sch(bytes.fromhex(first["tb"]))
         except ValueError as exc:
             return {**result, "status": "invalid_mac", "reason": str(exc)}
         if identity is None:
@@ -100,6 +112,10 @@ def interpret_scan(log, report):
         result["received_identity_hex"] = identity.hex()
         if identity.hex() != report["expected_identity_hex"]:
             return {**result, "status": "identity_mismatch"}
+        if ccch is not None:
+            result["dl_ccch_hex"] = ccch.hex()
+        if first["first_cce"] is not None:
+            result["harq_feedback"] = {field: int(first[field]) for field in FEEDBACK_FIELDS}
         return {**result, "status": "resolved", "c_rnti": report["temporary_c_rnti"]}
     complete = "msg4_scan: complete=1" in lines
     if not complete and "msg4_scan: complete=0" not in lines:

@@ -32,7 +32,7 @@ static int read_uint(const char **cursor, uint64_t *value, char delimiter)
 }
 
 static int check_index(FILE *index, uint64_t samples, uint64_t hardware_start,
-                       int have_hardware_start)
+                       int have_hardware_start, uint64_t *first_tick)
 {
   char line[512];
   uint64_t written = 0U, next_tick = hardware_start, row = 0U;
@@ -58,6 +58,9 @@ static int check_index(FILE *index, uint64_t samples, uint64_t hardware_start,
               written, next_tick, tick);
       return -1;
     }
+    if (row == 0U) {
+      *first_tick = tick;
+    }
     next_tick = tick + count;
     written += count;
     ++row;
@@ -81,7 +84,7 @@ static int load_sidecars(replay_input_t *input, const char *path, uint32_t *ssb_
   }
 
   char line[512];
-  int raw = 0, have_tick = 0, complete = -1, invalid = 0;
+  int raw = 0, have_tick = 0, have_fraction = 0, complete = -1, invalid = 0;
   uint64_t tick = 0U;
   while (fgets(line, sizeof(line), meta)) {
     line[strcspn(line, "\r\n")] = '\0';
@@ -95,7 +98,14 @@ static int load_sidecars(replay_input_t *input, const char *path, uint32_t *ssb_
     } else if (!strcmp(line, "format")) {
       invalid |= strcmp(value, "sc16_le") != 0;
     } else if (!strcmp(line, "fs_hz")) {
-      input->block.fs_hz = strtod(value, NULL);
+      char *end;
+      input->block.fs_hz = strtod(value, &end);
+      input->hardware_rate_hz[0] = '\0';
+      if (end != value && *end == '\0' && strlen(value) < sizeof(input->hardware_rate_hz) &&
+          strspn(value, "0123456789.eE+-") == strlen(value)) {
+        /* Preserve the exact decimal rate used to generate hardware_sample. */
+        strcpy(input->hardware_rate_hz, value);
+      }
     } else if (!strcmp(line, "center_freq_hz")) {
       input->block.rx_freq_hz = strtod(value, NULL);
     } else if (!strcmp(line, "ssb_freq_offset_hz")) {
@@ -115,6 +125,12 @@ static int load_sidecars(replay_input_t *input, const char *path, uint32_t *ssb_
     } else if (!strcmp(line, "ts_first")) {
       const char *cursor = value;
       have_tick = read_uint(&cursor, &tick, '\0') == 0;
+    } else if (!strcmp(line, "ts_first_frac")) {
+      char *end;
+      const double fraction = strtod(value, &end);
+      invalid |= have_fraction || end == value || *end || !isfinite(fraction) || fraction < 0.0 || fraction >= 1.0;
+      input->hardware_start_frac = fraction;
+      have_fraction = 1;
     } else if (!strcmp(line, "complete")) {
       complete = !strcmp(value, "1");
     } else if (!strcmp(line, "pci")) {
@@ -129,7 +145,7 @@ static int load_sidecars(replay_input_t *input, const char *path, uint32_t *ssb_
   }
   invalid |= ferror(meta);
   fclose(meta);
-  if (invalid) {
+  if (invalid || (have_fraction && (!have_tick || !raw))) {
     return -1;
   }
   input->legacy_prefix = !raw && input->seed_pci >= 0 && input->seed_offset >= 0;
@@ -147,9 +163,10 @@ static int load_sidecars(replay_input_t *input, const char *path, uint32_t *ssb_
     perror("replay_iq: blocks.csv");
     return -1;
   }
-  const int rc = check_index(index, input->samples, tick, have_tick);
+  const int rc = check_index(index, input->samples, tick, have_tick, &input->hardware_start);
   fclose(index);
   if (!rc) {
+    input->hardware_time_valid = input->hardware_rate_hz[0] != '\0';
     printf("replay_iq: continuity=verified complete=%s\n",
            complete == 1 ? "yes" : complete == 0 ? "no" : "unknown");
   }
@@ -174,6 +191,7 @@ int replay_open(replay_input_t *input, const char *path, double fs_override,
     return -1;
   }
   input->samples = (uint64_t)bytes / 4U;
+  input->hardware_start_frac = 0.0;
   input->read_samples = read_samples;
   input->nr_band = -1;
   input->seed_pci = input->seed_offset = -1;
@@ -186,6 +204,9 @@ int replay_open(replay_input_t *input, const char *path, double fs_override,
     return -1;
   }
   if (fs_override > 0.0) {
+    if (fs_override != input->block.fs_hz) {
+      input->hardware_time_valid = 0;
+    }
     input->block.fs_hz = fs_override;
   }
   if (!isfinite(input->block.fs_hz) || input->block.fs_hz < 256.0 * 15000.0 ||
@@ -234,6 +255,7 @@ int replay_read(replay_input_t *input, uint64_t offset, uint32_t count, c16_t *b
     buffer[i] = (c16_t){re >= 32768 ? re - 65536 : re, im >= 32768 ? im - 65536 : im};
   }
   input->block.abs_samp0 = input->origin + offset;
+  input->block.ts_first = input->hardware_time_valid ? input->hardware_start + offset : 0U;
   input->block.nsamps = count;
   input->block.rx[0] = buffer;
   return 0;

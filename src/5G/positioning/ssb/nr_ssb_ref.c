@@ -1,5 +1,6 @@
 #include "nr_pos_types.h"
 #include "nr_pos_api.h"
+#include "nr_ssb_fft.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -54,8 +55,8 @@ static uint32_t nr_v0_ssb_nfft_from_fs(double fs_hz)
   if (nfft < 256U) {
     nfft = 256U;
   }
-  if (nfft > 4096U) {
-    nfft = 4096U;
+  if (nfft > NR_SSB_MAX_NFFT) {
+    nfft = NR_SSB_MAX_NFFT;
   }
   if ((nfft & 1U) != 0U) {
     nfft++;
@@ -180,37 +181,6 @@ static int nr_v0_ofdm_mod_fd(const float *Xr, const float *Xi, uint32_t nfft,
   return 0;
 }
 
-static void nr_v0_gen_prbs(uint32_t c_init, uint8_t *c, uint32_t len)
-{
-  enum { NC = 1600 };
-  const uint32_t need = NC + len + 31U;
-  uint8_t *x1 = (uint8_t *)calloc(need, sizeof(*x1));
-  uint8_t *x2 = (uint8_t *)calloc(need, sizeof(*x2));
-  if (!x1 || !x2) {
-    free(x1);
-    free(x2);
-    if (c) {
-      memset(c, 0, sizeof(*c) * (size_t)len);
-    }
-    return;
-  }
-
-  x1[0] = 1U;
-  for (uint32_t i = 0; i < 31U; i++) {
-    x2[i] = (uint8_t)((c_init >> i) & 1U);
-  }
-  for (uint32_t n = 0; n < (NC + len); n++) {
-    x1[n + 31U] = (uint8_t)((x1[n + 3U] + x1[n]) & 1U);
-    x2[n + 31U] = (uint8_t)((x2[n + 3U] + x2[n + 2U] + x2[n + 1U] + x2[n]) & 1U);
-  }
-  for (uint32_t n = 0; n < len; n++) {
-    c[n] = (uint8_t)((x1[n + NC] + x2[n + NC]) & 1U);
-  }
-
-  free(x1);
-  free(x2);
-}
-
 static void nr_v0_build_sss_seq(int nid1, int nid2, float *seq);
 
 static inline uint32_t nr_v0_lte_gold_generic(uint32_t *x1, uint32_t *x2, uint8_t reset)
@@ -281,18 +251,23 @@ void nr_v0_pss_build_td_f_fs(int nid2, double fs_hz,
   }
 
   float pss[NR_V0_PSS_LEN];
-  float *Xr = (float *)calloc(nfft, sizeof(*Xr));
-  float *Xi = (float *)calloc(nfft, sizeof(*Xi));
-  if (!Xr || !Xi) {
-    free(Xr);
-    free(Xi);
-    return;
-  }
   nr_v0_build_pss_seq(nid2, pss);
-  nr_v0_map_real_seq_to_fd(pss, NR_V0_PSS_LEN, Xr, Xi, nfft, -64);
-  (void)nr_v0_ofdm_mod_fd(Xr, Xi, nfft, cp, td_i, td_q, len);
-  free(Xr);
-  free(Xi);
+  /* Visit the occupied bins in the same order as the full OFDM inverse DFT. */
+  enum { negative_bins = 64, nonnegative_bins = NR_V0_PSS_LEN - negative_bins };
+  for (uint32_t n = 0; n < nfft; ++n) {
+    double real = 0.0, imag = 0.0;
+    for (uint32_t k = 0; k < NR_V0_PSS_LEN; ++k) {
+      const uint32_t bin = k < nonnegative_bins ? k : nfft + k - NR_V0_PSS_LEN;
+      const double phase = 2.0 * M_PI * (double)(bin * n) / (double)nfft;
+      const double value = pss[(k + negative_bins) % NR_V0_PSS_LEN];
+      real += value * cos(phase);
+      imag += value * sin(phase);
+    }
+    td_i[cp + n] = (float)(real / nfft);
+    td_q[cp + n] = (float)(imag / nfft);
+  }
+  memcpy(td_i, td_i + nfft, cp * sizeof(*td_i));
+  memcpy(td_q, td_q + nfft, cp * sizeof(*td_q));
 }
 
 void nr_v0_pss_build_td_f(int nid2, float *td_i, float *td_q, uint32_t len)
@@ -385,39 +360,6 @@ static void nr_v0_sss_build_td_f_impl(int nid1, int nid2, double fs_hz,
   (void)nr_v0_ofdm_mod_fd(Xr, Xi, nfft, cp, td_i, td_q, len);
   free(Xr);
   free(Xi);
-}
-
-static int nr_v0_sss_build_td_iq(int nid1, int nid2,
-                                 c16_t *out, uint32_t out_len, float amp)
-{
-  const uint32_t need = nr_v0_pss_td_len();
-  if (!out || out_len < need) {
-    return -1;
-  }
-  float *ti = (float *)malloc(sizeof(*ti) * (size_t)need);
-  float *tq = (float *)malloc(sizeof(*tq) * (size_t)need);
-  if (!ti || !tq) {
-    free(ti);
-    free(tq);
-    return -1;
-  }
-  nr_v0_sss_build_td_f_impl(nid1, nid2, NR_V0_FS_HZ_FALLBACK, ti, tq, need);
-  if (!(amp > 0.0f)) {
-    amp = 12000.0f;
-  }
-  for (uint32_t n = 0; n < need; n++) {
-    float ir = amp * ti[n];
-    float iq = amp * tq[n];
-    if (ir > 32767.0f) ir = 32767.0f;
-    if (ir < -32768.0f) ir = -32768.0f;
-    if (iq > 32767.0f) iq = 32767.0f;
-    if (iq < -32768.0f) iq = -32768.0f;
-    out[n].r = (int16_t)lrintf(ir);
-    out[n].i = (int16_t)lrintf(iq);
-  }
-  free(ti);
-  free(tq);
-  return (int)need;
 }
 
 /* Public wrapper: build SSS time-domain reference (float IQ) for correlation. */
